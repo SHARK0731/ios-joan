@@ -53,7 +53,13 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          # Homebrew has no bottles for this Intel macOS: install only what is missing (a cmake build takes over half an hour)
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_UPGRADE=1
+          for t in jq cmake ninja; do command -v $t >/dev/null || brew install $t; done
+          # build.sh calls gum only to ask for a macOS version, which is set here
+          command -v gum >/dev/null || { printf "#!/bin/sh\nexit 1\n" | sudo tee /usr/local/bin/gum >/dev/null; sudo chmod +x /usr/local/bin/gum; }
+          for t in jq gum cmake ninja bash; do echo "$t: $(command -v $t)"; done
+          bash --version | head -1
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
