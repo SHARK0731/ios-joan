@@ -1,0 +1,54 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index dc72ef1..fc76aba 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -892,7 +892,9 @@ common_start:
+ #endif /* HAS_APPLE_PAC */
+ 
+ #if defined(SWEET)
+-	/* Invalidate stale ABL D-cache lines over 24MB kernel + PT + ADT + boot_args */
++	/* Invalidate stale ABL D-cache lines over 24MB kernel + PT + ADT + boot_args.
++	 * Never on a secondary core: the running cores hold dirty kernel lines. */
++	cbnz	x21, Lsweet_flush_done
+ 	and		x10, x23, #~0xffff
+ 	MOV64	x11, 0x1800000
+ Lsweet_flush_pt:
+@@ -900,6 +902,7 @@ Lsweet_flush_pt:
+ 	add		x10, x10, #64
+ 	subs	x11, x11, #64
+ 	b.gt	Lsweet_flush_pt
++Lsweet_flush_done:
+ 	dsb		sy
+ 	isb
+ 
+@@ -1005,7 +1008,12 @@ Lsweet_mark_c_pixel:
+ #endif
+ 
+ 	// If x21 != 0, we're doing a warm reset, so we need to trampoline to the kernel pmap.
++#if defined(SWEET)
++	/* The MMU is still off here: turn it on first, then trampoline. */
++	cbnz	x21, Lsweet_mmu_on
++#else
+ 	cbnz	x21, Ltrampoline
++#endif
+ 
+ 	// Set KVA of boot args as first arg
+ 	add		x0, x20, x22
+@@ -1060,13 +1068,16 @@ Lsweet_mark_o_pixel:
+ 	dsb		sy
+ 
+ 	/* Enable MMU (M=1, C=1, I=1): preserve firmware RES1 bits, clear A and WXN */
++Lsweet_mmu_on:
+ 	mrs		x1, SCTLR_EL1
+ 	MOV64	x2, (SCTLR_A_ENABLED | SCTLR_WXN_ENABLED)
+ 	bic		x1, x1, x2
+-	MOV64	x2, (SCTLR_M_ENABLED | SCTLR_C_ENABLED | SCTLR_I_ENABLED)
++	/* UCI/UCT/DZE: user-space cache maintenance, CTR_EL0 and dc zva, as in SCTLR_EL1_DEFAULT */
++	MOV64	x2, (SCTLR_M_ENABLED | SCTLR_C_ENABLED | SCTLR_I_ENABLED | SCTLR_UCI_ENABLED | SCTLR_UCT_ENABLED | SCTLR_DZE_ENABLED)
+ 	orr		x1, x1, x2
+ 	msr		SCTLR_EL1, x1
+ 	isb		sy
++	cbnz	x21, Ltrampoline
+ 
+ 	/* Sub-marker Green (x=264..288): MMU enabled (running under TTBR0)! */
+ 	MOV64	x6, (0x9d400000 + 2848 * 5760 + 264 * 4)

@@ -1,0 +1,23 @@
+name: phone-tools
+
+# netsvcd (from JeyKul/ios-taimen, MIT): makes the USB Ethernet link iOS's network service
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, v30-net]
+    paths: ["tools/phone/**", ".github/workflows/phone-tools.yml"]
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cd tools/phone; mkdir -p out
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -o out/netsvcd netsvcd.c \
+            -framework CoreFoundation -framework SystemConfiguration
+          codesign -f -s - --entitlements netsvcd-ents.plist out/netsvcd
+          codesign -d --entitlements - out/netsvcd; shasum -a 256 out/netsvcd
+      - uses: actions/upload-artifact@v4
+        with: { name: phone-tools, path: tools/phone/out/ }

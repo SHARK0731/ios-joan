@@ -1,0 +1,244 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..bba161b 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,8 @@ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/joan_input.c			standard
++bsd/dev/joan_blit.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/joan_blit.c b/bsd/dev/joan_blit.c
+new file mode 100644
+index 0000000..37ace41
+--- /dev/null
++++ b/bsd/dev/joan_blit.c
+@@ -0,0 +1,69 @@
++/*
++ * LG V30 (joan): scale the 1125x2436 iPhone X picture over the whole 1440x2880 panel (bilinear).
++ * Exact ratios: 25/32 across, 203/240 down. NEON through inline assembly.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#ifdef HOSTTEST
++#include <stdlib.h>
++#define IOMallocData malloc
++#define IOFreeData(p,n) free(p)
++#else
++#include <IOKit/IOLib.h>
++#endif
++#pragma clang diagnostic ignored "-Weverything"
++typedef unsigned char u8;typedef unsigned int u32;typedef unsigned long u64;
++typedef u8 v16 __attribute__((vector_size(16)));
++#define SW 1125
++#define SH 2436
++#define DW 1440
++#define DH 2880
++struct tab{u8 idx[8][16],wr[8][16];};
++/* idx: byte picks for 4 output pixels from the 4 pixels at base 3k (+pixel 3k/32 carry); wr: right-neighbour weight 0..127 of 128 */
++#define O(i) ((i)*25/32)
++#define B(k) O(4*(k))
++#define PX(k,j) (u8)(4*(O(4*(k)+(j))-B(k)))
++#define IB(k,j) PX(k,j),PX(k,j)+1,PX(k,j)+2,PX(k,j)+3
++#define F(k,j) (u8)(((4*(k)+(j))*25%32)*4)
++#define WB(k,j) F(k,j),F(k,j),F(k,j),F(k,j)
++#define RI(k) {IB(k,0),IB(k,1),IB(k,2),IB(k,3)}
++#define RW(k) {WB(k,0),WB(k,1),WB(k,2),WB(k,3)}
++static const struct tab TAB={{RI(0),RI(1),RI(2),RI(3),RI(4),RI(5),RI(6),RI(7)},{RW(0),RW(1),RW(2),RW(3),RW(4),RW(5),RW(6),RW(7)}};
++static const u8 BASE8[8]={B(0),B(1),B(2),B(3),B(4),B(5),B(6),B(7)};
++static inline v16 ld(const void*p){v16 v;__asm__("ldr %q0,[%1]":"=w"(v):"r"(p),"m"(*(const u8(*)[16])p));return v;}
++static inline void st(void*p,v16 v){__asm__("str %q1,[%2]":"=m"(*(u8(*)[16])p):"w"(v),"r"(p));}
++static inline v16 tbl(v16 t,v16 i){v16 v;__asm__("tbl %0.16b,{%1.16b},%2.16b":"=w"(v):"w"(t),"w"(i));return v;}
++/* (l*(128-w) + r*w + 64) >> 7, per byte */
++static inline v16 mix(v16 l,v16 r,v16 w){
++	v16 iw=128-w,lo,hi,d;
++	__asm__("umull %0.8h,%3.8b,%5.8b\n umull2 %1.8h,%3.16b,%5.16b\n umlal %0.8h,%4.8b,%6.8b\n umlal2 %1.8h,%4.16b,%6.16b\n rshrn %2.8b,%0.8h,#7\n rshrn2 %2.16b,%1.8h,#7"
++	    :"=&w"(lo),"=&w"(hi),"=&w"(d):"w"(l),"w"(r),"w"(iw),"w"(w));return d;}
++static u32 mix1(u32 a,u32 b,u32 w){u32 r=0;for(int s=0;s<32;s+=8)r|=((((a>>s&255)*(128-w)+(b>>s&255)*w+64)>>7)&255)<<s;return r;}
++static void hrow(const u32*s,u32*d){
++	for(int g=0;g<DW/32;g++,s+=25,d+=32)for(int k=0;k<8;k++){
++		const u8*p=(const u8*)(s+BASE8[k]);v16 i=ld(TAB.idx[k]);
++		if(g==DW/32-1&&k==7){ for(int j=0;j<4;j++){int o=O(28+j);u32 a=s[o],b=o+1<25?s[o+1]:a;d[28+j]=mix1(a,b,F(7,j));} continue;}
++		st((d+4*k),mix(tbl(ld(p),i),tbl(ld(p+4),i),ld(TAB.wr[k]))); } }
++static void vrow(const u32*a,const u32*b,u32 w,u32*d){
++	v16 vw=(v16){0}+(u8)w;
++	for(int x=0;x<DW;x+=8){v16 p=mix(ld((a+x)),ld((b+x)),vw),q=mix(ld((a+x+4)),ld((b+x+4)),vw);
++		st((d+x),p);st((d+x+4),q);} }
++/* pix/rb/pw/ph: panel; src: first pixel of the layer; lx,ly,w,h: layer in presented (1125x2436) coordinates.
++ * Returns 0 if this is not the V30 panel (the caller then copies 1:1). */
++int joan_blit(u8*pix,u32 rb,u32 pw,u32 ph,const u8*src,u32 bpr,int lx,int ly,int w,int h);
++int
++joan_blit(u8*pix,u32 rb,u32 pw,u32 ph,const u8*src,u32 bpr,int lx,int ly,int w,int h){
++	if(pw!=DW||ph!=DH||lx<0||ly<0)return 0;
++	if(lx+w>SW)w=SW-lx; if(ly+h>SH)h=SH-ly; if(w<=0||h<=0)return 1;
++	if(w==SW&&h==SH){
++		u32*buf=IOMallocData(2*DW*4);if(!buf)return 1;u32*l0=buf,*l1=buf+DW;int c0=-1,c1=-1;
++		for(int y=0;y<DH;y++){int p=y*203,a=p/240,b=a+1<SH?a+1:a;u32 wt=(u32)(p%240)*128/240;
++			if(c0!=a){if(c1==a){u32*t=l0;l0=l1;l1=t;c0=c1;c1=-1;}else{hrow((const u32*)(src+(u64)a*bpr),l0);c0=a;}}
++			if(c1!=b){hrow((const u32*)(src+(u64)b*bpr),l1);c1=b;}
++			vrow(l0,l1,wt,(u32*)(pix+(u64)y*rb)); }
++		IOFreeData(buf,2*DW*4);return 1; }
++	/* partial layer: same mapping, nearest pixel */
++	int x0=(lx*32+24)/25,x1=((lx+w)*32+24)/25,y0=(ly*240+202)/203,y1=((ly+h)*240+202)/203;
++	for(int y=y0;y<y1&&y<DH;y++){const u32*s=(const u32*)(src+(u64)(y*203/240-ly)*bpr);u32*d=(u32*)(pix+(u64)y*rb);for(int x=x0;x<x1&&x<DW;x++)d[x]=s[x*25/32-lx];}
++	return 1;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/joan_input.c b/bsd/dev/joan_input.c
+new file mode 100644
+index 0000000..9e57ee8
+--- /dev/null
++++ b/bsd/dev/joan_input.c
+@@ -0,0 +1,101 @@
++/*
++ * LG V30 (joan) touch panel (ST FTM4, bit-banged I2C on TLMM gpio 85-89/125) and power/volume keys
++ * (PM8998 through the SPMI observer channels, reads only). Replaces sweet_keys.c / sweet_touch.c.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <IOKit/IOLib.h>
++#pragma clang diagnostic ignored "-Weverything"
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sweet_hid_key(int key, int down);
++typedef unsigned char u8;typedef unsigned int u32;typedef unsigned long u64;
++#define NOINL __attribute__((noinline))
++struct st{u64 tlmm[5],intp,core,obs_pon,obs_gpio;int n;};
++#define G_INT_ 125
++static struct st*S;
++static u64 pin(int g){return g==G_INT_?S->intp:S->tlmm[g-85];}
++static u32 R(int g,int i){return*(volatile u32*)(pin(g)+4*i);}
++static void W(int g,int i,u32 v){*(volatile u32*)(pin(g)+4*i)=v;__asm__ volatile("dsb sy");}
++static u64 cnt(void){u64 v;__asm__ volatile("isb\n mrs %0,cntvct_el0":"=r"(v));return v;}
++static void udelay(int n){u64 f;__asm__("mrs %0,cntfrq_el0":"=r"(f));u64 e=cnt()+(u64)n*f/1000000+1;while(cnt()<e);}
++static void msleep_(int n){IOSleep(n);}
++/* LG V30 (joan) ST FTM4 touch over bit-banged I2C, power/volume keys over SPMI. Written for this port;
++ * register facts from LG's published msm8998 kernel (touch_ftm4.c, pinctrl-msm8998.c, spmi-pmic-arb.c).
++ * Users provide: u32 R(int gpio,int io), void W(int gpio,int io,u32 v), void udelay(int), void msleep_(int). */
++#define G_VDD 85
++#define G_VIO 86
++#define G_SDA 87
++#define G_SCL 88
++#define G_RST 89
++#define G_INT 125
++#define ADDR 0x49
++/* TLMM ctl: pull[1:0] 3=up, func[5:2]=0 gpio, drive[8:6] (2mA steps), OE bit 9; io: in bit0, out bit1 */
++#define CTL(pull,ma,oe) ((pull)|(((ma)/2-1)<<6)|((oe)<<9))
++static void gout(int g,int v){W(g,1,v?2:0);W(g,0,CTL(0,6,1));}
++static void hi(int g){W(g,0,CTL(3,2,0));}                    /* released: pulled up */
++static void lo(int g){W(g,1,0);W(g,0,CTL(3,2,1));}           /* driven low */
++static int in(int g){return R(g,1)&1;}
++static void hd(void){udelay(1);}
++static int sclhi(void){hi(G_SCL);for(int i=0;i<2000;i++){if(in(G_SCL))return 0;udelay(1);}return -1;}
++static int i2c_start(void){hi(G_SDA);hd();if(sclhi())return -1;hd();lo(G_SDA);hd();lo(G_SCL);hd();return 0;}
++static void i2c_stop(void){lo(G_SDA);hd();sclhi();hd();hi(G_SDA);hd();}
++static int i2c_tx(int b){for(int i=7;i>=0;i--){if(b>>i&1)hi(G_SDA);else lo(G_SDA);hd();if(sclhi())return -1;hd();lo(G_SCL);}
++	hi(G_SDA);hd();if(sclhi())return -1;hd();int n=in(G_SDA);lo(G_SCL);hd();return n?-1:0;}
++static int i2c_rx(int ack){int b=0;hi(G_SDA);for(int i=0;i<8;i++){hd();if(sclhi())return -1;hd();b=b<<1|in(G_SDA);lo(G_SCL);}
++	if(ack)lo(G_SDA);else hi(G_SDA);hd();sclhi();hd();lo(G_SCL);hd();hi(G_SDA);return b;}
++static int xfer(const u8*w,int nw,u8*r,int nr){
++	int e=-1; if(i2c_start())goto out; if(i2c_tx(ADDR<<1)){e=-2;goto out;} for(int i=0;i<nw;i++)if(i2c_tx(w[i])){e=-3;goto out;}
++	if(nr){ if(i2c_start()||i2c_tx(ADDR<<1|1)){e=-4;goto out;} for(int i=0;i<nr;i++){int b=i2c_rx(i+1<nr);if(b<0){e=-5;goto out;}r[i]=(u8)b;} }
++	e=0;
++out:	i2c_stop(); return e; }
++static int wr4(u8 a,u8 b,u8 c,u8 d){u8 w[4];w[0]=a;w[1]=b;w[2]=c;w[3]=d;return xfer(w,4,0,0);}
++static void bus_clear(void){hi(G_SDA);for(int i=0;i<9;i++){lo(G_SCL);hd();hi(G_SCL);hd();}i2c_stop();}
++/* returns chip id (0x3670 expected) or a negative error; *ready = last event byte seen while waiting */
++static int ftm4_init(int*ready){
++	u8 a[3],v[8],c; gout(G_RST,0); gout(G_VDD,1); gout(G_VIO,1); W(G_INT,0,CTL(3,2,0)); hi(G_SDA); hi(G_SCL); msleep_(15); gout(G_RST,1); msleep_(20);
++	bus_clear(); a[0]=0xB6;a[1]=0;a[2]=4; for(int i=0;i<8;i++)v[i]=0;
++	int e=0; for(int t=0;t<10;t++){e=xfer(a,3,v,7);if(!e&&v[1]==0x36)break;msleep_(20);} if(e)return e;
++	int id=v[1]<<8|v[2]; if(id!=0x3670)return id;
++	wr4(0xB6,0,0x1E,0x20); msleep_(10); wr4(0xB6,0,0x28,0x80); msleep_(10);
++	c=0x85; *ready=0; for(int t=0;t<60;t++){ if(!xfer(&c,1,v,8)&&v[0]){*ready=v[0];if(v[0]==0x10)break;} msleep_(10); }
++	wr4(0xB6,0,0x2C,0x48); c=0x93; xfer(&c,1,0,0); msleep_(50); return id; }
++/* drain the FIFO; calls T(finger,down,panel x,panel y) */
++static int ftm4_poll(void (*T)(void*,int,int,int,int),void*ctx,int force){
++	u8 a[3],n[2],d[64],c=0x86; if(!force&&in(G_INT))return 0; a[0]=0xB6;a[1]=0;a[2]=0x23; if(xfer(a,3,n,2))return -1; int k=(n[0]|n[1]<<8)>>9; if(!k)return 0; if(k>8)k=8;
++	if(xfer(&c,1,d,k*8))return -1;
++	for(int i=0;i<k;i++){u8*q=d+i*8;int id=q[0]>>4,ev=q[0]&15;if(id>9)continue;
++		if(ev==3||ev==5)T(ctx,id,1,q[1]<<4|q[3]>>4,q[2]<<4|(q[3]&15)); else if(ev==4)T(ctx,id,0,0,0);}
++	return k; }
++
++static int obs_rd(u64 o,int reg){if(!o)return -1;*(volatile u32*)o=(1u<<27)|(u32)(reg&0xff)<<4;__asm__ volatile("dsb sy");
++	for(int i=0;i<200;i++){u32 s=*(volatile u32*)(o+8);if(s&1)return s&0xe?-1:(int)(*(volatile u32*)(o+0x18)&0xff);udelay(1);}return -1;}
++static u64 obs_map(int per){for(int n=0;n<512;n++){u32 r=*(volatile u32*)(S->core+0x800+4*n);if((r>>8&0xfff)==(u32)per)return ml_io_map(0x09400000ul+0x8000ul*n,0x1000);}return 0;}
++static void T(void*c,int f,int d,int x,int y){
++	/* panel 1440x2880 -> 1125x2436 image scaled to the whole panel (blit.c); sweet_hid_touch adds (22,18) itself */
++	if(d)sweet_hid_touch(f,1,x*25/32-22,y*203/240-18);else sweet_hid_touch(f,0,0,0); if(d&&S->n<6){S->n++;printf("JOAN TOUCH: finger %d at panel %d,%d\n",f,x,y);}}
++static NOINL void run(void){
++	int ready=0,pwr=0,dn=0,up=0,tick=0,bad=0,down=0;
++	int id=ftm4_init(&ready); printf("JOAN TOUCH: FTM4 id %x ready %x int %d\n",id,ready,in(G_INT));
++	int k0=obs_rd(S->obs_pon,0x10),g0=obs_rd(S->obs_gpio,8); printf("JOAN KEYS: pon %x gpio6 %x\n",k0,g0);
++	int gidle=g0&1;
++	for(;;){
++		if(id==0x3670){int r=ftm4_poll(T,0,(tick&63)==0);if(r<0){if(++bad>40){bad=0;for(int f=0;f<10;f++)sweet_hid_touch(f,0,0,0);id=ftm4_init(&ready);printf("JOAN TOUCH: re-init id %x\n",id);}}else bad=0;down=r;}
++		if((tick&3)==0){
++			int k=obs_rd(S->obs_pon,0x10); if(k>=0){if((k&1)!=pwr){pwr=k&1;sweet_hid_key(0,pwr);}if((k>>1&1)!=dn){dn=k>>1&1;sweet_hid_key(2,dn);}}
++			int g=obs_rd(S->obs_gpio,8); if(g>=0&&((g&1)!=gidle)!=up){up=!up;sweet_hid_key(1,up);} }
++		tick++;(void)down;IOSleep(6);
++	}}
++static NOINL void joan_input_thread(void*a,wait_result_t w){
++	struct st s; (void)a;(void)w; S=&s; s.n=0;
++	IOSleep(3000); /* let the display and HID services register first */
++	for(int g=0;g<5;g++)s.tlmm[g]=ml_io_map(0x03d00000ul+0x1000ul*(85+g),0x1000);
++	s.intp=ml_io_map(0x03d00000ul+0x1000ul*G_INT_,0x1000); s.core=ml_io_map(0x0800f000,0x1000);
++	s.obs_pon=obs_map(0x008); s.obs_gpio=obs_map(0x0C5); run(); }
++void joan_input_init(void);
++void
++joan_input_init(void){thread_t t=0; if(kernel_thread_start(joan_input_thread,0,&t)==KERN_SUCCESS)thread_deallocate(t);else printf("JOAN INPUT: thread failed\n");}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6b926fe..9f434b4 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -50,8 +50,7 @@ extern void thread_deallocate(thread_t);
+ extern int hz;
+ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+-extern void sweet_keys_init(void);
+-extern void sweet_touch_init(void);
++extern void joan_input_init(void);
+ extern void sweet_usb_probe(void);
+ 
+ #define REG_CAP         0x00
+@@ -657,8 +656,7 @@ sweet_ufs_init(void)
+ 	sweet_log_start();
+ 	sweet_sample_start();
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+-	sweet_keys_init();
+-	sweet_touch_init();
++	joan_input_init();       /* LG V30: FTM4 touch + PM8998 keys (joan_input.c) */
+ 	sweet_usb_probe();
+ 	return 0;
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3d06a52..a3ca6dd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -36,6 +36,9 @@
+  */
+ #include "SweetSurface.h"
+ 
++/* bsd/dev/joan_blit.c */
++extern "C" int joan_blit(unsigned char *pix, unsigned rb, unsigned pw, unsigned ph, const unsigned char *src,
++    unsigned bpr, int lx, int ly, int w, int h);
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ #if defined(SWEET)
+@@ -390,7 +393,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
+-		if (src != 0 && bpe == 4) {
++		if (src != 0 && bpe == 4 && !joan_blit((unsigned char *)fPixels, fRowBytes, fWidth, fHeight,
++		    (const unsigned char *)(src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4),
++		    s->bytesPerRow, dx + fOffX, dy + fOffY, w, h)) {
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
