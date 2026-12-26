@@ -1,0 +1,32 @@
+diff --git a/bsd/dev/joan_blit.c b/bsd/dev/joan_blit.c
+index 2bdc33f..dfeeaa2 100644
+--- a/bsd/dev/joan_blit.c
++++ b/bsd/dev/joan_blit.c
+@@ -40,7 +40,7 @@ static inline v16 dim(v16 p,v16 m){v16 lo,hi,d;
+ static u32 mix1(u32 a,u32 b,u32 w){u32 r=0;for(int s=0;s<32;s+=8)r|=((((a>>s&255)*(128-w)+(b>>s&255)*w+64)>>7)&255)<<s;return r;}
+ static void hrow(const u32*s,u32*d){
+ 	int k=0;
+-	for(;k<GR&&J.base[k]+8<=J.sw;k++){const u32*p=s+J.base[k];st(d+4*k,mix(tbl(ld(p),J.g[k].idx),tbl(ld(p+4),J.g[k].idx),J.g[k].w));}
++	for(;k<GR&&J.base[k]+8<=J.sw;k++){const u32*p=s+J.base[k];st(d+4*k,mix(tbl(ld(p),J.g[k].idx),tbl(ld(p+1),J.g[k].idx),J.g[k].w));}
+ 	for(int x=4*k;x<DW;x++){u32 q=(u32)x*(u32)J.sw,o=q/DW,w=(q%DW)*128/DW;d[x]=mix1(s[o],s[o+1<(u32)J.sw?o+1:o],w);} }
+ static void vrow(const u32*a,const u32*b,u32 w,u32*d){
+ 	v16 vw=(v16){0}+(u8)w;
+diff --git a/iokit/Kernel/arm/JoanModem.cpp b/iokit/Kernel/arm/JoanModem.cpp
+index 079539e..6215d88 100644
+--- a/iokit/Kernel/arm/JoanModem.cpp
++++ b/iokit/Kernel/arm/JoanModem.cpp
+@@ -3227,7 +3227,13 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+ 		}
+ 		break;
+ 	case WLFW_BDF_DOWNLOAD:
+-		if (!ok) {
++		/*
++		 * The last segment starts a CRC check of the board data. On some phones the released files fail
++		 * it (QMI error 1, malformed) and the firmware uses them all the same: ath10k qmi.c goes on too.
++		 */
++		if (!ok && err == 1 && w_bdf_off >= w_bdf_len) {
++			LOG("M7: t=%u ms: board data CRC refused (err 1), going on as ath10k does", g_ms);
++		} else if (!ok) {
+ 			LOG("M7: t=%u ms: bdf segment %u FAILED err %u", g_ms, w_bdf_seg - 1, err);
+ 			w_step = "bdf download FAILED";
+ 			break;
