@@ -11,8 +11,28 @@ index 2bdc33f..dfeeaa2 100644
  	for(int x=4*k;x<DW;x++){u32 q=(u32)x*(u32)J.sw,o=q/DW,w=(q%DW)*128/DW;d[x]=mix1(s[o],s[o+1<(u32)J.sw?o+1:o],w);} }
  static void vrow(const u32*a,const u32*b,u32 w,u32*d){
  	v16 vw=(v16){0}+(u8)w;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 089b3e7..a8db4f2 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -813,6 +813,15 @@ sweet_log_position(void)
+ 	return os_atomic_load(&sweet_log_total, relaxed);
+ }
+ 
++/* wake the log thread now instead of at its next interval */
++void sweet_log_flush(void);
++
++void
++sweet_log_flush(void)
++{
++	wakeup(&sweet_log_chan);
++}
++
+ struct sweet_log_header {
+ 	char magic[8];
+ 	uint32_t version, size;
 diff --git a/iokit/Kernel/arm/JoanModem.cpp b/iokit/Kernel/arm/JoanModem.cpp
-index 079539e..6215d88 100644
+index 079539e..00727e1 100644
 --- a/iokit/Kernel/arm/JoanModem.cpp
 +++ b/iokit/Kernel/arm/JoanModem.cpp
 @@ -3227,7 +3227,13 @@ wlfw_rx(const uint8_t *d, uint32_t len)
@@ -30,3 +50,136 @@ index 079539e..6215d88 100644
  			LOG("M7: t=%u ms: bdf segment %u FAILED err %u", g_ms, w_bdf_seg - 1, err);
  			w_step = "bdf download FAILED";
  			break;
+@@ -3467,6 +3473,15 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
+ 	return ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
+ }
+ 
++/* A log line that is on the storage before the next register access: a stalled access stops the phone. */
++extern "C" void sweet_log_flush(void);
++#define STEP(fmt, ...) do { LOG(fmt, ##__VA_ARGS__); sweet_log_flush(); IOSleep(120); } while (0)
++
++/*
++ * V30: boot v11 stopped here with context bank 4 (the Pixel's choice, clear of banks 0-3). LG's kernel
++ * (arm-smmu.c, skip-init) takes the lowest free bank, writes CBA2R and CBAR before it touches the
++ * bank's own page, one SMR for each stream, SMR before S2CR. The same here; joansmmucb=N overrides.
++ */
+ static bool
+ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ {
+@@ -3476,57 +3491,66 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ 		return false;
+ 	}
+ 	uint32_t cr0 = r32(s, 0x0), id0 = r32(s, 0x20), id1 = r32(s, 0x24);
+-	uint32_t nsmr = id0 & 0xFF, ncb = id1 & 0xFF;
++	uint32_t nsmr = MIN(id0 & 0xFF, 32u), ncb = MIN(id1 & 0xFF, 32u);
+ 	uint32_t psize = (id1 & (1u << 31)) ? 0x10000 : 0x1000, npage = 1u << (((id1 >> 28) & 7) + 1);
+-	uint32_t slot = ~0u, cb = ~0u, smr, s2cr;
+-	uint64_t used = 0;
++	uint32_t slots[2] = { ~0u, ~0u }, want = mask + 1, got = 0, used = 0;
++	int cb = -1;
+ 
+-	LOG("M8: smmu: sCR0 %08x ID0 %08x ID1 %08x: %u SMRs, %u CBs, page %x x%u", cr0, id0, id1, nsmr, ncb, psize, npage);
+-	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
+-		smr = r32(s, 0x800 + 4 * i);
+-		s2cr = r32(s, 0xC00 + 4 * i);
+-		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
+-			slot = i;                           /* already there: reuse */
+-		} else if ((smr >> 31) == 0 && slot == ~0u) {
+-			slot = i;
++	STEP("M8: smmu: sCR0 %08x ID0 %08x ID1 %08x: %u SMRs, %u CBs, page %x x%u", cr0, id0, id1, nsmr, ncb, psize, npage);
++	for (uint32_t i = 0; i < nsmr; i++) {
++		uint32_t smr = r32(s, 0x800 + 4 * i), s2cr = r32(s, 0xC00 + 4 * i);
++		bool valid = (smr >> 31) != 0;
++		if (valid || i == 0) {
++			LOG("M8: smmu: SMR%u %08x S2CR %08x", i, smr, s2cr);
++		}
++		if (valid && ((s2cr >> 16) & 3) == 0) {
++			used |= 1u << (s2cr & 0x1F);
+ 		}
+-		if ((smr >> 31) != 0 && ((s2cr >> 16) & 3) == 0) {
+-			used |= 1ull << (s2cr & 0x3F);
++		if (valid && smmu_sid_match(smr, sid, mask)) {
++			LOG("M8: smmu: stream %#x is already matched by SMR%u", sid, i);
++		} else if (!valid && got < want && got < 2) {
++			slots[got++] = i;
+ 		}
+ 	}
+-	for (uint32_t i = 4; i < ncb && i < 64; i++) {  /* keep clear of the loader's cb0..3 */
+-		if ((used & (1ull << i)) == 0) {
+-			cb = i;
+-			break;
++	(void)PE_parse_boot_argn("joansmmucb", &cb, sizeof(cb));
++	for (uint32_t i = 0; cb < 0 && i < ncb; i++) {
++		if ((used & (1u << i)) == 0) {
++			cb = (int)i;
+ 		}
+ 	}
+-	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1) * psize > SMMU_SIZE) {
+-		LOG("M8: smmu: no free SMR/CB (slot %u cb %u)", slot, cb);
++	if (got < want || cb < 0 || (uint64_t)(npage + (uint32_t)cb + 1) * psize > SMMU_SIZE) {
++		LOG("M8: smmu: no free SMR/CB (%u slots, cb %d)", got, cb);
+ 		return false;
+ 	}
+ 	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+-	w32(cbp, 0x58, 0xFFFFFFFF);                 /* FSR: clear */
++	STEP("M8: smmu: used banks %#x; taking CB%d, SMR%u/%u; reading CBAR", used, cb, slots[0], slots[1]);
++	STEP("M8: smmu: CBAR %08x CBA2R %08x; writing CBA2R, CBAR", r32(gr1, 4 * (uint32_t)cb), r32(gr1, 0x800 + 4 * (uint32_t)cb));
++	w32(gr1, 0x800 + 4 * (uint32_t)cb, CB_CLONE_CBA2R);
++	w32(gr1, 4 * (uint32_t)cb, CB_CLONE_CBAR | ((uint32_t)cb + 2));     /* VMID = bank + 2 */
++	STEP("M8: smmu: CBAR %08x; reading the bank's SCTLR", r32(gr1, 4 * (uint32_t)cb));
++	STEP("M8: smmu: SCTLR %08x; writing the bank", r32(cbp, 0x0));
+ 	w32(cbp, 0x20, 0);                          /* TTBR0 */
+ 	w32(cbp, 0x24, 0);
++	w32(cbp, 0x28, 0);                          /* TTBR1 */
++	w32(cbp, 0x2C, 0);
+ 	w32(cbp, 0x30, 0);                          /* TCR */
+ 	w32(cbp, 0x10, 0);                          /* TCR2 */
+ 	w32(cbp, 0x38, 0);                          /* MAIR */
+ 	w32(cbp, 0x3C, 0);
+-	w32(gr1, 0x800 + 4 * cb, CB_CLONE_CBA2R);
+-	w32(gr1, 0x000 + 4 * cb, CB_CLONE_CBAR);
+-	w32(cbp, 0x0, CB_CLONE_SCTLR);              /* SCTLR last */
+-	w32(s, 0xC00 + 4 * slot, cb);               /* S2CR: type 0 (translate), this bank */
+-	w32(s, 0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid);   /* SMR valid last */
++	w32(cbp, 0x0, CB_CLONE_SCTLR);              /* SCTLR last: M = 0, addresses pass unchanged */
++	STEP("M8: smmu: SCTLR %08x; writing the stream entries", r32(cbp, 0x0));
++	for (uint32_t i = 0; i < want; i++) {
++		w32(s, 0x800 + 4 * slots[i], (1u << 31) | (sid + i));
++		w32(s, 0xC00 + 4 * slots[i], (uint32_t)cb);
++	}
++	STEP("M8: smmu: stream entries written; TLB sync");
+ 	w32(s, 0x70, 0);                            /* sTLBGSYNC */
+-	uint32_t n;
+-	for (n = 0; n < 100000 && (r32(s, 0x74) & 1) != 0; n++) {
++	for (uint32_t n = 0; n < 10000 && (r32(s, 0x74) & 1) != 0; n++) {
+ 		IODelay(1);
+ 	}
+-	smr = r32(s, 0x800 + 4 * slot);
+-	s2cr = r32(s, 0xC00 + 4 * slot);
+-	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0x3F) == cb;
+-	LOG("M8: smmu: %s identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s", name, sid, mask, cb,
+-	    slot, smr, s2cr, r32(cbp, 0x0), ok ? "OK" : "NOT as written");
++	uint32_t a = r32(s, 0x800 + 4 * slots[0]), b = r32(s, 0xC00 + 4 * slots[0]);
++	bool ok = a == ((1u << 31) | sid) && ((b >> 16) & 3) == 0 && (b & 0xFF) == (uint32_t)cb;
++	STEP("M8: smmu: %s CB%d: SMR %08x S2CR %08x -> %s", name, cb, a, b, ok ? "OK" : "NOT as written");
+ 	return ok;
+ }
+ 
+@@ -3657,6 +3681,8 @@ ce_start(void)
+ 			off += ce_tx_slots(c) * ce_tx_sz(c);
+ 		}
+ 	}
++	STEP("M8: ce: reading CE0 CTRL1");
++	STEP("M8: ce: CE0 CTRL1 %08x; programming the rings", ce_rd(0, CTRL1));
+ 	/* the CE writes its read indices to ce_rri[ce] (src [15:0], dst [31:16]) */
+ 	w32(ce_regs, WRAP_RRI_LO, (uint32_t)ce_rri_pa);
+ 	w32(ce_regs, WRAP_RRI_HI, (uint32_t)(ce_rri_pa >> 32) & ADDR_HI_MASK);
+@@ -3694,7 +3720,7 @@ ce_start(void)
+ 		ce_wr(c, DR_WR_IDX, ce[c].dst_wr);
+ 	}
+ 	ce_up = true;
+-	LOG("M8: t=%u ms: ce: %u rings programmed, rx posted", g_ms, CE_COUNT);
++	STEP("M8: t=%u ms: ce: %u rings programmed, rx posted", g_ms, CE_COUNT);
+ 	return true;
+ }
+ 
