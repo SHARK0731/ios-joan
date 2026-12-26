@@ -1,0 +1,1393 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index bba161b..a4aa66c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/joan_input.c			standard
+ bsd/dev/joan_blit.c			standard
++bsd/dev/joan_clock.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+@@ -377,6 +378,7 @@ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+ bsd/kern/bsd_init.c			standard
++bsd/kern/joan_rootfix.c		standard
+ ./init_sysent.c				standard
+ bsd/kern/kdebug_common.c		standard
+ bsd/kern/kdebug_triage.c		standard
+diff --git a/bsd/dev/joan_blit.c b/bsd/dev/joan_blit.c
+index 37ace41..2bdc33f 100644
+--- a/bsd/dev/joan_blit.c
++++ b/bsd/dev/joan_blit.c
+@@ -1,34 +1,32 @@
+ /*
+- * LG V30 (joan): scale the 1125x2436 iPhone X picture over the whole 1440x2880 panel (bilinear).
+- * Exact ratios: 25/32 across, 203/240 down. NEON through inline assembly.
++ * LG V30 (joan): scale the picture iOS draws (1125x2436, or joanw= x joanh=) over the whole 1440x2880
++ * panel (bilinear, NEON through inline assembly). A shadow copy of the last frame lets unchanged rows be
++ * skipped and the brightness be changed without a new frame: the panel is an OLED, so darker pixels are
++ * the brightness control (no DSI commands are sent).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #ifdef HOSTTEST
+ #include <stdlib.h>
++#include <string.h>
+ #define IOMallocData malloc
+-#define IOFreeData(p,n) free(p)
++#define IOLockAlloc() ((void*)1)
++#define IOLockLock(l) (void)(l)
++#define IOLockUnlock(l) (void)(l)
++typedef void IOLock;
+ #else
++#include <sys/systm.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
+ #endif
+ #pragma clang diagnostic ignored "-Weverything"
+ typedef unsigned char u8;typedef unsigned int u32;typedef unsigned long u64;
+ typedef u8 v16 __attribute__((vector_size(16)));
+-#define SW 1125
+-#define SH 2436
+ #define DW 1440
+ #define DH 2880
+-struct tab{u8 idx[8][16],wr[8][16];};
+-/* idx: byte picks for 4 output pixels from the 4 pixels at base 3k (+pixel 3k/32 carry); wr: right-neighbour weight 0..127 of 128 */
+-#define O(i) ((i)*25/32)
+-#define B(k) O(4*(k))
+-#define PX(k,j) (u8)(4*(O(4*(k)+(j))-B(k)))
+-#define IB(k,j) PX(k,j),PX(k,j)+1,PX(k,j)+2,PX(k,j)+3
+-#define F(k,j) (u8)(((4*(k)+(j))*25%32)*4)
+-#define WB(k,j) F(k,j),F(k,j),F(k,j),F(k,j)
+-#define RI(k) {IB(k,0),IB(k,1),IB(k,2),IB(k,3)}
+-#define RW(k) {WB(k,0),WB(k,1),WB(k,2),WB(k,3)}
+-static const struct tab TAB={{RI(0),RI(1),RI(2),RI(3),RI(4),RI(5),RI(6),RI(7)},{RW(0),RW(1),RW(2),RW(3),RW(4),RW(5),RW(6),RW(7)}};
+-static const u8 BASE8[8]={B(0),B(1),B(2),B(3),B(4),B(5),B(6),B(7)};
++#define GR (DW/4)
++struct grp{v16 idx,w;};
++struct jb{IOLock*lock;u32*shadow;u32*lines;struct grp*g;unsigned short*base;u8*dirty;u8*pix;u32 rb;int sw,sh,have;volatile int force;u32 mul;};
++static struct jb J;
+ static inline v16 ld(const void*p){v16 v;__asm__("ldr %q0,[%1]":"=w"(v):"r"(p),"m"(*(const u8(*)[16])p));return v;}
+ static inline void st(void*p,v16 v){__asm__("str %q1,[%2]":"=m"(*(u8(*)[16])p):"w"(v),"r"(p));}
+ static inline v16 tbl(v16 t,v16 i){v16 v;__asm__("tbl %0.16b,{%1.16b},%2.16b":"=w"(v):"w"(t),"w"(i));return v;}
+@@ -37,33 +35,65 @@ static inline v16 mix(v16 l,v16 r,v16 w){
+ 	v16 iw=128-w,lo,hi,d;
+ 	__asm__("umull %0.8h,%3.8b,%5.8b\n umull2 %1.8h,%3.16b,%5.16b\n umlal %0.8h,%4.8b,%6.8b\n umlal2 %1.8h,%4.16b,%6.16b\n rshrn %2.8b,%0.8h,#7\n rshrn2 %2.16b,%1.8h,#7"
+ 	    :"=&w"(lo),"=&w"(hi),"=&w"(d):"w"(l),"w"(r),"w"(iw),"w"(w));return d;}
++static inline v16 dim(v16 p,v16 m){v16 lo,hi,d;
++	__asm__("umull %0.8h,%3.8b,%4.8b\n umull2 %1.8h,%3.16b,%4.16b\n rshrn %2.8b,%0.8h,#8\n rshrn2 %2.16b,%1.8h,#8":"=&w"(lo),"=&w"(hi),"=&w"(d):"w"(p),"w"(m));return d;}
+ static u32 mix1(u32 a,u32 b,u32 w){u32 r=0;for(int s=0;s<32;s+=8)r|=((((a>>s&255)*(128-w)+(b>>s&255)*w+64)>>7)&255)<<s;return r;}
+ static void hrow(const u32*s,u32*d){
+-	for(int g=0;g<DW/32;g++,s+=25,d+=32)for(int k=0;k<8;k++){
+-		const u8*p=(const u8*)(s+BASE8[k]);v16 i=ld(TAB.idx[k]);
+-		if(g==DW/32-1&&k==7){ for(int j=0;j<4;j++){int o=O(28+j);u32 a=s[o],b=o+1<25?s[o+1]:a;d[28+j]=mix1(a,b,F(7,j));} continue;}
+-		st((d+4*k),mix(tbl(ld(p),i),tbl(ld(p+4),i),ld(TAB.wr[k]))); } }
++	int k=0;
++	for(;k<GR&&J.base[k]+8<=J.sw;k++){const u32*p=s+J.base[k];st(d+4*k,mix(tbl(ld(p),J.g[k].idx),tbl(ld(p+4),J.g[k].idx),J.g[k].w));}
++	for(int x=4*k;x<DW;x++){u32 q=(u32)x*(u32)J.sw,o=q/DW,w=(q%DW)*128/DW;d[x]=mix1(s[o],s[o+1<(u32)J.sw?o+1:o],w);} }
+ static void vrow(const u32*a,const u32*b,u32 w,u32*d){
+ 	v16 vw=(v16){0}+(u8)w;
+-	for(int x=0;x<DW;x+=8){v16 p=mix(ld((a+x)),ld((b+x)),vw),q=mix(ld((a+x+4)),ld((b+x+4)),vw);
+-		st((d+x),p);st((d+x+4),q);} }
+-/* pix/rb/pw/ph: panel; src: first pixel of the layer; lx,ly,w,h: layer in presented (1125x2436) coordinates.
+- * Returns 0 if this is not the V30 panel (the caller then copies 1:1). */
+-int joan_blit(u8*pix,u32 rb,u32 pw,u32 ph,const u8*src,u32 bpr,int lx,int ly,int w,int h);
++	if(J.mul>=256){for(int x=0;x<DW;x+=8){v16 p=mix(ld(a+x),ld(b+x),vw),q=mix(ld(a+x+4),ld(b+x+4),vw);st(d+x,p);st(d+x+4,q);}return;}
++	v16 m=(v16){0}+(u8)J.mul;
++	for(int x=0;x<DW;x+=8){v16 p=dim(mix(ld(a+x),ld(b+x),vw),m),q=dim(mix(ld(a+x+4),ld(b+x+4),vw),m);st(d+x,p);st(d+x+4,q);} }
++/* copy n pixels if they differ; returns whether they did */
++static int cpdiff(u32*d,const u32*s,int n){
++	int i=0,c=0;
++	for(;i+16<=n;i+=16){v16 a=ld(s+i),b=ld(s+i+4),e=ld(s+i+8),f=ld(s+i+12);v16 x=(a^ld(d+i))|(b^ld(d+i+4))|(e^ld(d+i+8))|(f^ld(d+i+12));
++		u64 l,h;__asm__("umov %0,%2.d[0]\n umov %1,%2.d[1]":"=r"(l),"=r"(h):"w"(x)); if(l|h){c=1;st(d+i,a);st(d+i+4,b);st(d+i+8,e);st(d+i+12,f);} }
++	for(;i<n;i++)if(d[i]!=s[i]){d[i]=s[i];c=1;}
++	return c; }
++/* lock held: draw every panel row that depends on a dirty source row */
++static void redraw(int all){
++	u32*l0=J.lines,*l1=J.lines+DW;int c0=-1,c1=-1;
++	for(int y=0;y<DH;y++){u32 p=(u32)y*(u32)J.sh;int a=p/DH,b=a+1<J.sh?a+1:a;u32 wt=(p%DH)*128/DH;
++		if(!all&&!J.dirty[a]&&!J.dirty[b])continue;
++		if(c0!=a){if(c1==a){u32*t=l0;l0=l1;l1=t;c0=c1;c1=-1;}else{hrow(J.shadow+(u64)a*J.sw,l0);c0=a;}}
++		if(c1!=b){hrow(J.shadow+(u64)b*J.sw,l1);c1=b;}
++		vrow(l0,l1,wt,(u32*)(J.pix+(u64)y*J.rb)); }
++	memset(J.dirty,0,J.sh); }
++int joan_blit_setup(u8*pix,u32 rb,u32 pw,u32 ph,int sw,int sh);
+ int
+-joan_blit(u8*pix,u32 rb,u32 pw,u32 ph,const u8*src,u32 bpr,int lx,int ly,int w,int h){
+-	if(pw!=DW||ph!=DH||lx<0||ly<0)return 0;
+-	if(lx+w>SW)w=SW-lx; if(ly+h>SH)h=SH-ly; if(w<=0||h<=0)return 1;
+-	if(w==SW&&h==SH){
+-		u32*buf=IOMallocData(2*DW*4);if(!buf)return 1;u32*l0=buf,*l1=buf+DW;int c0=-1,c1=-1;
+-		for(int y=0;y<DH;y++){int p=y*203,a=p/240,b=a+1<SH?a+1:a;u32 wt=(u32)(p%240)*128/240;
+-			if(c0!=a){if(c1==a){u32*t=l0;l0=l1;l1=t;c0=c1;c1=-1;}else{hrow((const u32*)(src+(u64)a*bpr),l0);c0=a;}}
+-			if(c1!=b){hrow((const u32*)(src+(u64)b*bpr),l1);c1=b;}
+-			vrow(l0,l1,wt,(u32*)(pix+(u64)y*rb)); }
+-		IOFreeData(buf,2*DW*4);return 1; }
+-	/* partial layer: same mapping, nearest pixel */
+-	int x0=(lx*32+24)/25,x1=((lx+w)*32+24)/25,y0=(ly*240+202)/203,y1=((ly+h)*240+202)/203;
+-	for(int y=y0;y<y1&&y<DH;y++){const u32*s=(const u32*)(src+(u64)(y*203/240-ly)*bpr);u32*d=(u32*)(pix+(u64)y*rb);for(int x=x0;x<x1&&x<DW;x++)d[x]=s[x*25/32-lx];}
+-	return 1;
+-}
++joan_blit_setup(u8*pix,u32 rb,u32 pw,u32 ph,int sw,int sh){
++	if(pw!=DW||ph!=DH||sw<720||sw>=DW||sh<1440||sh>=DH)return 0;
++	J.sw=sw;J.sh=sh;J.pix=pix;J.rb=rb;J.mul=256;
++	J.shadow=IOMallocData((u64)sw*sh*4);J.lines=IOMallocData(2*DW*4);J.g=IOMallocData(GR*sizeof(struct grp));J.base=IOMallocData(GR*2);J.dirty=IOMallocData(sh);
++	if(!J.shadow||!J.lines||!J.g||!J.base||!J.dirty)return 0;
++	memset(J.shadow,0,(u64)sw*sh*4);memset(J.dirty,0,sh);
++	for(int k=0;k<GR;k++){u32 b=(u32)(4*k)*(u32)sw/DW;J.base[k]=(unsigned short)b;u8 ix[16],w[16];
++		for(int j=0;j<4;j++){u32 q=(u32)(4*k+j)*(u32)sw,o=q/DW-b;for(int c=0;c<4;c++){ix[4*j+c]=(u8)(4*o+c);w[4*j+c]=(u8)((q%DW)*128/DW);}}
++		J.g[k].idx=ld(ix);J.g[k].w=ld(w);}
++	J.force=1;J.lock=IOLockAlloc();return J.lock!=0; }
++/* the panel memory was written by someone else (fade, console): draw everything next time */
++void joan_blit_invalidate(void);
++void
++joan_blit_invalidate(void){J.force=1;}
++/* level 0..255 from iOS. Pixel values are gamma coded: multiplier 72..256 of 256 (about 6 %..100 % light).
++ * Never black: turning the display off is a separate request. */
++void joan_set_brightness(u32 level);
++void
++joan_set_brightness(u32 level){
++	if(level>255)level=255; u32 r=0;while((r+1)*(r+1)<=level*255)r++; u32 m=72+184*r/255; if(!J.lock){return;}
++	IOLockLock(J.lock); if(m!=J.mul){J.mul=m;if(J.have&&!J.force)redraw(1);} IOLockUnlock(J.lock); }
++/* src: first pixel of the layer; lx,ly,w,h: layer in presented coordinates. Returns 0 when not set up (the caller copies 1:1). */
++int joan_blit(const u8*src,u32 bpr,int lx,int ly,int w,int h);
++int
++joan_blit(const u8*src,u32 bpr,int lx,int ly,int w,int h){
++	if(!J.lock||lx<0||ly<0)return 0;
++	if(lx+w>J.sw)w=J.sw-lx; if(ly+h>J.sh)h=J.sh-ly; if(w<=0||h<=0)return 1;
++	IOLockLock(J.lock); int any=0,all=J.force;J.force=0;
++	for(int y=0;y<h;y++)if(cpdiff(J.shadow+(u64)(ly+y)*J.sw+lx,(const u32*)(src+(u64)y*bpr),w)){J.dirty[ly+y]=1;any=1;}
++	J.have=1; if(any||all)redraw(all);
++	IOLockUnlock(J.lock); return 1; }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/joan_clock.c b/bsd/dev/joan_clock.c
+new file mode 100644
+index 0000000..8603288
+--- /dev/null
++++ b/bsd/dev/joan_clock.c
+@@ -0,0 +1,332 @@
++/*
++ * LG V30 (joan) CPU clocks. Always: every core's speed is measured once and logged (JOAN CLK). Boot-arg
++ * joanclk=1 also logs the clock and rail registers (reads only). joangold=MHZ with cpus=8 moves the four
++ * Gold cores from 300 MHz (where the boot loader leaves them) onto their own PLL.
++ * Adapted from JeyKul/ios-taimen 0090, 0224 and 0226 (MIT): the Pixel 2 XL is the same MSM8998.
++ * The rail voltages are never changed: a speed the present voltage does not cover is refused.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/processor.h>
++#include <kern/kalloc.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <IOKit/IOLib.h>
++#pragma clang diagnostic ignored "-Weverything"
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern bool joan_pmic_read(unsigned ppid, uint8_t addr, uint8_t *out);  /* joan_input.c */
++
++static uint32_t
++clk_rd(vm_offset_t b, uint32_t off)
++{
++	return *(volatile uint32_t *)(b + off);
++}
++
++static void
++clk_wr(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(b + off) = v;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static uint32_t
++joan_rd1(uint64_t pa)
++{
++	vm_offset_t b = ml_io_map(trunc_page_64(pa), PAGE_SIZE);
++	return b ? clk_rd(b, (uint32_t)(pa & PAGE_MASK)) : 0xffffffffu;
++}
++
++static uint64_t
++perf_ns(uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns;
++}
++
++static uint64_t
++perf_mhz(void)
++{
++	uint64_t n = 1u << 18, x = 0;	/* 4M cycles: 2 ms at 2 GHz, 14 ms at 300 MHz */
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	uint64_t t0 = mach_absolute_time();
++	__asm__ volatile(
++		"1:\n"
++		".rept 16\n"
++		"add %0, %0, #1\n"
++		".endr\n"
++		"subs %1, %1, #1\n"
++		"b.ne 1b\n"
++		: "+r"(x), "+r"(n) :: "cc");
++	uint64_t ns = perf_ns(mach_absolute_time() - t0);
++	ml_set_interrupts_enabled(istate);
++	return ns ? (16ull << 18) * 1000 / ns : 0;
++}
++
++/*
++ * G1 (joangold=MHZ, needs cpus=8): the gold cluster from GPLL0 / 2 (300 MHz) onto its own PLL
++ * at the voltage XBL left (docs/joan-clocks-plan.md 3.2). Boots 44-45: gold OSM off, GFMUX cfg
++ * 0x403 (GPLL0 / 2), gold PLL already running at L 0x20 with silver's USER/CONFIG values, MEM-ACC
++ * 0 (level 2), APM 0 (arrays on MX), S13 at 896 mV. Bin-2 rows at constant MEM-ACC level 2, rail
++ * needed = open-loop + 16 mV (plan section 2); the cap is 1728 MHz, the highest row below the
++ * 800 mV APM and 852 mV MEM-ACC thresholds. One step per row; after each, every gold core must
++ * run at 19.2 x L (1 %) and give CPU0's self-test result, or gold goes back to GPLL0 for
++ * good. joan_gold_watch parks gold above 90 C (no OSM, LMh or thermal driver).
++ */
++#define TG_PLL_PA       0x17816000u     /* gold PLL: MODE +0, L +4, USER +0xc, CONFIG_LO +0x10, STATUS +0x2c */
++#define TS_PLL_PA       0x17916000u     /* silver PLL: the template */
++#define TG_MUX_PA       0x17811000u     /* gold GFMUX: cmd +0x50, cfg +0x54 */
++#define TS_MUX_PA       0x17911000u
++#define TG_CFG_GPLL0    0x403u          /* SRC_SEL 4 (hmss_gpll0), div 2 */
++
++static vm_offset_t tg_pll, tg_mux;
++static unsigned tg_mhz;                 /* 0: on GPLL0 */
++
++static bool
++tg_poll(vm_offset_t b, uint32_t off, uint32_t mask, uint32_t want, unsigned us)
++{
++	for (unsigned i = 0; i <= us; i++) {
++		if ((clk_rd(b, off) & mask) == want) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++joan_gold_mux(uint32_t src_div)
++{
++	clk_wr(tg_mux, 0x54, (clk_rd(tg_mux, 0x54) & ~0x71fu) | src_div);
++	clk_wr(tg_mux, 0x50, 0x3);                      /* ROOT_EN | UPDATE */
++	return tg_poll(tg_mux, 0x50, 1u, 0u, 500);
++}
++
++static void
++joan_gold_park(const char *why)
++{
++	bool ok = joan_gold_mux(TG_CFG_GPLL0);
++	tg_mhz = 0;
++	printf("JOAN CLK: gold back on GPLL0 (%s): %s\n", why, ok ? "ok" : "mux update timeout");
++}
++
++static uint64_t
++joan_selftest(uint64_t *p, size_t words)
++{
++	uint64_t x = 0x9e3779b97f4a7c15ULL, h = 0xcbf29ce484222325ULL, m;
++	for (size_t i = 0; i < words; i++) {
++		x ^= x << 13;
++		x ^= x >> 7;
++		x ^= x << 17;
++		p[i] = x;
++	}
++	for (int r = 0; r < 10; r++) {
++		for (size_t i = 0; i < words; i++) {
++			h = (h ^ p[i]) * 0x100000001b3ULL;
++		}
++	}
++	m = h | 1;
++	for (int i = 0; i < 1000000; i++) {
++		m = m * 0x5851f42d4c957f2dULL + 1;
++	}
++	return h ^ m;
++}
++
++static void
++joan_gold(unsigned cap_mhz)
++{
++	static const struct {
++		uint32_t l, need_mv;
++	} step[] = {{47, 664}, {59, 664}, {70, 716}, {82, 776}, {90, 812}};
++	const size_t words = (1u << 20) / 8;
++	if (ml_get_cpu_count() < 8) {
++		printf("JOAN CLK: gold left at 300 MHz: needs cpus=8\n");
++		return;
++	}
++	tg_pll = ml_io_map(TG_PLL_PA, 0x1000);
++	tg_mux = ml_io_map(TG_MUX_PA, 0x1000);
++	vm_offset_t sp = ml_io_map(TS_PLL_PA, 0x1000), sm = ml_io_map(TS_MUX_PA, 0x1000);
++	uint32_t osm = joan_rd1(0x179c3004), acc = joan_rd1(0x179d1370), apm = joan_rd1(0x179d0018);
++	uint8_t lo = 0, hi = 0;
++	bool vok = joan_pmic_read(0x138, 0x40, &lo) && joan_pmic_read(0x138, 0x41, &hi);
++	unsigned mv = (unsigned)hi << 8 | lo;
++	if (!tg_pll || !tg_mux || !sp || !sm) {
++		printf("JOAN CLK: gold left at 300 MHz: map failed\n");
++		return;
++	}
++	uint32_t cfg = clk_rd(tg_mux, 0x54), cmd = clk_rd(tg_mux, 0x50), scfg = clk_rd(sm, 0x54);
++	printf("JOAN CLK: gold osm %#x cfg %#x cmd %#x acc %#x apm %#x S13 %u mV%s; pll user %#x/%#x cfg %#x/%#x\n",
++	    osm, cfg, cmd, acc, apm, mv, vok ? "" : " (unread)", clk_rd(tg_pll, 0xc), clk_rd(sp, 0xc),
++	    clk_rd(tg_pll, 0x10), clk_rd(sp, 0x10));
++	const char *refuse = (osm & 1u) ? "the OSM is on" :
++	    ((cfg >> 8) & 7u) != 4u || (cmd & 1u) ? "GFMUX not on GPLL0" :
++	    !vok || mv < 568 || mv > 1136 ? "rail voltage unknown" :
++	    acc != 0 ? "MEM-ACC not at level 2" :
++	    (apm & 0x1fu) != 0 && (apm & 0x1fu) != 3 ? "APM state unknown" :
++	    ((scfg >> 8) & 7u) != 3u && ((scfg >> 8) & 7u) != 5u ? "silver GFMUX not on its PLL" :
++	    clk_rd(tg_pll, 0xc) != clk_rd(sp, 0xc) || clk_rd(tg_pll, 0x10) != clk_rd(sp, 0x10) ?
++	    "gold PLL USER/CONFIG differ from silver's" : NULL;
++	if (refuse != NULL) {
++		printf("JOAN CLK: gold left at 300 MHz: %s\n", refuse);
++		return;
++	}
++	unsigned last = 0;
++	for (unsigned s = 0; s < sizeof(step) / sizeof(step[0]); s++) {
++		if (step[s].l * 192 / 10 <= cap_mhz && step[s].need_mv <= mv) {
++			last = s + 1;
++		}
++	}
++	if (last == 0) {
++		printf("JOAN CLK: gold left at 300 MHz: no row fits %u MHz / %u mV\n", cap_mhz, mv);
++		return;
++	}
++	uint64_t *buf = kalloc_data(words * 8, Z_WAITOK);
++	if (buf == NULL) {
++		return;
++	}
++	thread_bind(cpu_to_processor(0));
++	thread_block(THREAD_CONTINUE_NULL);
++	uint64_t ref = joan_selftest(buf, words);
++	for (unsigned s = 0; s < last; s++) {
++		uint32_t l = step[s].l;
++		unsigned want = l * 192 / 10;
++		if (tg_mhz != 0) {
++			joan_gold_park("reprogramming the PLL");
++		}
++		printf("JOAN CLK: gold step L=%u %u.%u MHz (needs %u mV, have %u)\n", l, l * 192 / 10, l * 192 % 10,
++		    step[s].need_mv, mv);
++		clk_wr(tg_pll, 0x0, 0x0);                       /* off: nothing uses it while gold is on GPLL0 */
++		clk_wr(tg_pll, 0x4, l);
++		clk_wr(tg_pll, 0x0, 0x2);                       /* BYPASSNL */
++		delay(10);
++		clk_wr(tg_pll, 0x0, 0x6);                       /* + RESET_N */
++		delay(60);
++		if (!tg_poll(tg_pll, 0x2c, 1u << 16, 1u << 16, 200)) {
++			printf("JOAN CLK: gold PLL L=%u did not lock (mode %#x status %#x)\n", l,
++			    clk_rd(tg_pll, 0x0), clk_rd(tg_pll, 0x2c));
++			clk_wr(tg_pll, 0x0, 0x0);
++			break;
++		}
++		clk_wr(tg_pll, 0x0, 0x7);                       /* + OUTCTRL */
++		if (!joan_gold_mux(scfg & 0x71fu)) {
++			joan_gold_park("GFMUX update timeout");
++			break;
++		}
++		tg_mhz = want;
++		char line[120];
++		int len = 0;
++		for (int c = 4; c < 8; c++) {
++			thread_bind(cpu_to_processor(c));
++			thread_block(THREAD_CONTINUE_NULL);
++			uint64_t mhz = perf_mhz(), r = joan_selftest(buf, words);
++			len += snprintf(line + len, sizeof(line) - (size_t)len, " cpu%d %llu MHz %s", c, mhz,
++			    r == ref ? "ok" : "MISMATCH");
++			if (r != ref || mhz * 100 < (uint64_t)want * 99 || mhz * 100 > (uint64_t)want * 101) {
++				thread_bind(cpu_to_processor(0));
++				thread_block(THREAD_CONTINUE_NULL);
++				joan_gold_park("self-test");
++				printf("JOAN CLK: gold cpu%d at L=%u: %llu MHz, self-test %s: staying at 300 MHz\n", c, l, mhz,
++				    r == ref ? "ok" : "mismatch");
++				thread_bind(NULL);
++				kfree_data(buf, words * 8);
++				return;
++			}
++		}
++		thread_bind(cpu_to_processor(0));
++		thread_block(THREAD_CONTINUE_NULL);
++		printf("JOAN CLK: gold at %u MHz:%s\n", want, line);
++	}
++	thread_bind(NULL);
++	kfree_data(buf, words * 8);
++}
++
++/* Every perf tick while gold runs off GPLL0: any TSENS sensor above 90.0 C parks it. */
++static void
++joan_gold_watch(void)
++{
++	static vm_offset_t ts[2];
++	static const uint32_t base[2] = {0x10aa000u, 0x10ad000u}, n[2] = {14, 8};
++	if (tg_mhz == 0) {
++		return;
++	}
++	for (int t = 0; t < 2; t++) {
++		if (ts[t] == 0 && (ts[t] = ml_io_map(base[t], 0x2000)) == 0) {
++			continue;
++		}
++		for (uint32_t i = 0; i < n[t]; i++) {
++			uint32_t v = clk_rd(ts[t], 0x10a0 + 4 * i);
++			int dc = (int)(v & 0xfffu);
++			if (!(v & (1u << 21))) {
++				continue;
++			}
++			if (dc & 0x800) {
++				dc -= 0x1000;
++			}
++			if (dc > 900) {
++				printf("JOAN CLK: tsens%d sensor %u at %d.%d C\n", t, i, dc / 10, dc % 10);
++				thread_bind(cpu_to_processor(0));
++				thread_block(THREAD_CONTINUE_NULL);
++				joan_gold_park("hot");
++				thread_bind(NULL);
++				return;
++			}
++		}
++	}
++}
++
++static void
++joan_clock_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	int clk = 0, gold = 0;
++	(void)PE_parse_boot_argn("joanclk", &clk, sizeof(clk));
++	(void)PE_parse_boot_argn("joangold", &gold, sizeof(gold));
++	IOSleep(15000);
++	int n = ml_get_cpu_count();
++	for (int pass = 0; pass < 2; pass++) {
++		for (int c = 0; c < n && c < 8; c++) {
++			thread_bind(cpu_to_processor(c));
++			thread_block(THREAD_CONTINUE_NULL);
++			uint64_t midr;
++			__asm__ volatile ("mrs %0, midr_el1" : "=r"(midr));
++			printf("JOAN CLK: cpu%d %llu MHz midr %#llx\n", c, perf_mhz(), midr);
++		}
++		thread_bind(NULL);
++		if (pass == 1 || (clk == 0 && gold == 0)) {
++			break;
++		}
++		if (clk != 0) {
++			uint8_t lo = 0, hi = 0;
++			printf("JOAN CLK: osm silver %#x gold %#x acc %#x apm %#x\n", joan_rd1(0x179c1004), joan_rd1(0x179c3004),
++			    joan_rd1(0x179d1370), joan_rd1(0x179d0018));
++			printf("JOAN CLK: silver mux %#x pll L %u user %#x cfg %#x; gold mux %#x pll L %u user %#x cfg %#x\n",
++			    joan_rd1(TS_MUX_PA + 0x54), joan_rd1(TS_PLL_PA + 4), joan_rd1(TS_PLL_PA + 0xc), joan_rd1(TS_PLL_PA + 0x10),
++			    joan_rd1(TG_MUX_PA + 0x54), joan_rd1(TG_PLL_PA + 4), joan_rd1(TG_PLL_PA + 0xc), joan_rd1(TG_PLL_PA + 0x10));
++			bool ok = joan_pmic_read(0x12f, 0x40, &lo) && joan_pmic_read(0x12f, 0x41, &hi);
++			printf("JOAN CLK: silver rail S10 %u mV%s\n", (unsigned)hi << 8 | lo, ok ? "" : " (unread)");
++			ok = joan_pmic_read(0x138, 0x40, &lo) && joan_pmic_read(0x138, 0x41, &hi);
++			printf("JOAN CLK: gold rail S13 %u mV%s\n", (unsigned)hi << 8 | lo, ok ? "" : " (unread)");
++		}
++		if (gold <= 0) {
++			break;
++		}
++		joan_gold((unsigned)gold);
++	}
++	while (tg_mhz != 0) {
++		joan_gold_watch();
++		IOSleep(2000);
++	}
++}
++
++void joan_clock_init(void);
++void
++joan_clock_init(void)
++{
++	thread_t t;
++	if (kernel_thread_start(joan_clock_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/joan_input.c b/bsd/dev/joan_input.c
+index 9e57ee8..4ec4775 100644
+--- a/bsd/dev/joan_input.c
++++ b/bsd/dev/joan_input.c
+@@ -74,6 +74,15 @@ static int ftm4_poll(void (*T)(void*,int,int,int,int),void*ctx,int force){
+ static int obs_rd(u64 o,int reg){if(!o)return -1;*(volatile u32*)o=(1u<<27)|(u32)(reg&0xff)<<4;__asm__ volatile("dsb sy");
+ 	for(int i=0;i<200;i++){u32 s=*(volatile u32*)(o+8);if(s&1)return s&0xe?-1:(int)(*(volatile u32*)(o+0x18)&0xff);udelay(1);}return -1;}
+ static u64 obs_map(int per){for(int n=0;n<512;n++){u32 r=*(volatile u32*)(S->core+0x800+4*n);if((r>>8&0xfff)==(u32)per)return ml_io_map(0x09400000ul+0x8000ul*n,0x1000);}return 0;}
++/* PMIC register read through the observer channels (no writes). ppid = SID << 8 | peripheral. */
++bool joan_pmic_read(u32 ppid,u8 addr,u8*out);
++bool
++joan_pmic_read(u32 ppid,u8 addr,u8*out){
++	static struct{u32 ppid;u64 va;}m[8];static u64 core;int i; if(!core&&!(core=ml_io_map(0x0800f000,0x1000)))return false;
++	for(i=0;i<8&&m[i].va&&m[i].ppid!=ppid;i++); if(i==8)return false;
++	if(!m[i].va){int n;for(n=0;n<512;n++)if((*(volatile u32*)(core+0x800+4*n)>>8&0xfff)==ppid)break; if(n==512)return false; m[i].ppid=ppid;m[i].va=ml_io_map(0x09400000ul+0x8000ul*n,0x1000);if(!m[i].va)return false;}
++	for(int t=0;t<3;t++){int v=obs_rd(m[i].va,addr);if(v>=0){*out=(u8)v;return true;}} return false; }
++int joan_display_off;
+ static void T(void*c,int f,int d,int x,int y){
+ 	/* panel 1440x2880 -> 1125x2436 image scaled to the whole panel (blit.c); sweet_hid_touch adds (22,18) itself */
+ 	if(d)sweet_hid_touch(f,1,x*25/32-22,y*203/240-18);else sweet_hid_touch(f,0,0,0); if(d&&S->n<6){S->n++;printf("JOAN TOUCH: finger %d at panel %d,%d\n",f,x,y);}}
+@@ -84,10 +93,10 @@ static NOINL void run(void){
+ 	int gidle=g0&1;
+ 	for(;;){
+ 		if(id==0x3670){int r=ftm4_poll(T,0,(tick&63)==0);if(r<0){if(++bad>40){bad=0;for(int f=0;f<10;f++)sweet_hid_touch(f,0,0,0);id=ftm4_init(&ready);printf("JOAN TOUCH: re-init id %x\n",id);}}else bad=0;down=r;}
+-		if((tick&3)==0){
++		if((tick&3)==0||joan_display_off){
+ 			int k=obs_rd(S->obs_pon,0x10); if(k>=0){if((k&1)!=pwr){pwr=k&1;sweet_hid_key(0,pwr);}if((k>>1&1)!=dn){dn=k>>1&1;sweet_hid_key(2,dn);}}
+ 			int g=obs_rd(S->obs_gpio,8); if(g>=0&&((g&1)!=gidle)!=up){up=!up;sweet_hid_key(1,up);} }
+-		tick++;(void)down;IOSleep(6);
++		tick++;(void)down;IOSleep(joan_display_off?40:down>0?6:10);
+ 	}}
+ static NOINL void joan_input_thread(void*a,wait_result_t w){
+ 	struct st s; (void)a;(void)w; S=&s; s.n=0;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 9f434b4..3da12c7 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -51,6 +51,7 @@ extern int hz;
+ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void joan_input_init(void);
++extern void joan_clock_init(void);
+ extern void sweet_usb_probe(void);
+ 
+ #define REG_CAP         0x00
+@@ -656,6 +657,7 @@ sweet_ufs_init(void)
+ 	sweet_log_start();
+ 	sweet_sample_start();
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
++	joan_clock_init();
+ 	joan_input_init();       /* LG V30: FTM4 touch + PM8998 keys (joan_input.c) */
+ 	sweet_usb_probe();
+ 	return 0;
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb2a2bf..6eec808 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1098,6 +1098,13 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		extern void joan_rootfix(void);
++		joan_rootfix();         /* patch the mounted iOS root from the ROOTFIX blob */
++	}
++#endif
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+diff --git a/bsd/kern/joan_rootfix.c b/bsd/kern/joan_rootfix.c
+new file mode 100644
+index 0000000..b21febc
+--- /dev/null
++++ b/bsd/kern/joan_rootfix.c
+@@ -0,0 +1,368 @@
++/*
++ * LG V30 root fixups (bsd/kern/taimen_rootfix.c of JeyKul/ios-taimen, MIT): the iOS root on userdata is patched at every boot, once launchd has
++ * remounted it read-write (see rootfix_thread), from the payload blob ROOTFIX (/chosen/memory-map, mkpayload --blob;
++ * built by port/tools/joan/mkrootfix.py). No reflash and no HFS+ tools on the PC: the
++ * mounted root (ufsrw=1) is written through the VFS.
++ *   blob     "RFX1", u32 count, then records: u32 op, mode, uid, gid, path length, data
++ *            length, the NUL-terminated path, the data (both padded to 4 bytes)
++ *   ops      1 write (create or replace), 2 write only if absent (prefs iOS may own later),
++ *            3 mkdir if absent, 4 remove if present, 5 as 2 from u32 size + zlib data;
++ *            owner and mode set on what was written or created; "@HOSTUUID@" in a path
++ *            is replaced by IOPlatformUUID
++ * Without the blob nothing happens. Boot-arg joanrootfix=0 skips it.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/mount_internal.h>
++#include <sys/kernel.h>
++#include <sys/kauth.h>
++#include <kern/thread.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <uuid/uuid.h>
++#include <libkern/zlib.h>
++#include <kern/kalloc.h>
++
++extern vm_map_address_t phystokv(uint64_t pa);
++extern kern_return_t IOBSDGetPlatformUUID(__darwin_uuid_t uuid, mach_timespec_t timeoutp);
++extern int joan_mkdir(const char *path, int mode, vfs_context_t ctx);   /* vfs_syscalls.c */
++extern int joan_rename(const char *from, const char *to, vfs_context_t ctx);
++extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++void joan_rootfix(void);
++
++#define RFX_MAGIC       0x31584652u     /* "RFX1" */
++#define RFX_WRITE       1u
++#define RFX_CREATE      2u
++#define RFX_MKDIR       3u
++#define RFX_REMOVE      4u
++#define RFX_CREATE_Z    5u      /* as RFX_CREATE; data: u32 size, then a zlib stream */
++#define RFX_ONCE        10u     /* the records after this one are applied only while path is absent; it is created after them */
++#define RFX_RENAME      6u      /* path -> data (a NUL-terminated path), if path exists and data does not */
++
++/*
++ * "@HOSTUUID@" in a path becomes IOPlatformUUID (gethostuuid; from the ADT's unique-chip-id
++ * and chip-id), the name CFPreferences gives ByHost files, e.g. LastSystemVersion in
++ * Preferences/ByHost/com.apple.migration.<uuid>.plist.
++ */
++static char rootfix_uuid[37];
++
++static const char *
++rootfix_path(const char *path, char *buf, size_t len)
++{
++	const char *at = strstr(path, "@HOSTUUID@");
++	if (at == NULL) {
++		return path;
++	}
++	if (rootfix_uuid[0] == '\0') {
++		uuid_t u;
++		mach_timespec_t timeout = {5, 0};
++		if (IOBSDGetPlatformUUID(u, timeout) != KERN_SUCCESS) {
++			return NULL;
++		}
++		uuid_unparse_upper(u, rootfix_uuid);
++		printf("JOAN ROOTFIX: IOPlatformUUID %s\n", rootfix_uuid);
++	}
++	snprintf(buf, len, "%.*s%s%s", (int)(at - path), path, rootfix_uuid, at + 10);
++	return buf;
++}
++
++static int
++rootfix_owner(vnode_t vp, uint32_t mode, uint32_t uid, uint32_t gid, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_uid, uid);
++	VATTR_SET(&va, va_gid, gid);
++	VATTR_SET(&va, va_mode, mode & 07777);
++	return vnode_setattr(vp, &va, ctx);
++}
++
++static int
++rootfix_write(const char *path, const uint8_t *data, uint32_t len, uint32_t mode, uint32_t uid,
++    uint32_t gid, bool only_if_absent, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err;
++	if (only_if_absent && vnode_lookup(path, 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		return EEXIST;
++	}
++	err = vnode_open(path, O_CREAT | FWRITE, (int)(mode & 07777), 0, &vp, ctx);
++	if (err) {
++		return err;
++	}
++	/*
++	 * vnode_open() leaves O_TRUNC to the caller (open1 does vnode_setsize). Boot 28 wrote
++	 * the 792 KB launchd.plist over the 1.45 MB original and kept its old tail, the binary
++	 * plist trailer included: launchd found "No service cache" and init exited.
++	 */
++	if ((err = vnode_setsize(vp, (off_t)0, 0, ctx)) != 0) {
++		(void)vnode_close(vp, FWRITE, ctx);
++		return err;
++	}
++	int resid = 0;
++	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0, UIO_SYSSPACE, IO_SYNC,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (err == 0 && resid != 0) {
++		err = EIO;
++	}
++	int err2 = rootfix_owner(vp, mode, uid, gid, ctx);
++	(void)vnode_close(vp, FWRITE, ctx);
++	return err ? err : err2;
++}
++
++static int
++rootfix_mkdir(const char *path, uint32_t mode, uint32_t uid, uint32_t gid, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		return EEXIST;
++	}
++	int err = joan_mkdir(path, (int)(mode & 07777), ctx);
++	if (err) {
++		return err;
++	}
++	if ((err = vnode_lookup(path, 0, &vp, ctx)) == 0) {
++		err = rootfix_owner(vp, mode, uid, gid, ctx);
++		vnode_put(vp);
++	}
++	return err;
++}
++
++/*
++ * zlib's allocations (a few hundred KB for one inflate), with the size in front for the free.
++ */
++static void *
++rootfix_zalloc(void *opaque, u_int items, u_int size)
++{
++	(void)opaque;
++	size_t n = (size_t)items * size + 16;
++	uint8_t *p = kalloc_data(n, Z_WAITOK | Z_ZERO);
++	if (p == NULL) {
++		return NULL;
++	}
++	*(size_t *)p = n;
++	return p + 16;
++}
++
++static void
++rootfix_zfree(void *opaque, void *ptr)
++{
++	(void)opaque;
++	uint8_t *p = (uint8_t *)ptr - 16;
++	kfree_data(p, *(size_t *)p);
++}
++
++/*
++ * RFX_CREATE_Z: written only if absent, from u32 size + zlib data (mkrootfix.py --zfile). ABL
++ * starts no payload over ~35 MiB (boot 78); the 19 MB sweetgl dylib is ~4.4 MB this way.
++ */
++static int
++rootfix_create_z(const char *path, const uint8_t *data, uint32_t dlen, uint32_t mode, uint32_t uid,
++    uint32_t gid, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		return EEXIST;
++	}
++	if (dlen < 4) {
++		return EINVAL;
++	}
++	uint32_t olen;
++	memcpy(&olen, data, 4);
++	if (olen == 0 || olen > (256u << 20)) {
++		return EINVAL;
++	}
++	uint8_t *out = kalloc_data(olen, Z_WAITOK);
++	if (out == NULL) {
++		return ENOMEM;
++	}
++	z_stream zs = {
++		.next_in = (Bytef *)(uintptr_t)(data + 4), .avail_in = dlen - 4,
++		.next_out = out, .avail_out = olen,
++		.zalloc = rootfix_zalloc, .zfree = rootfix_zfree,
++	};
++	int err = EINVAL;
++	if (inflateInit(&zs) == Z_OK) {
++		int r = inflate(&zs, Z_FINISH);
++		inflateEnd(&zs);
++		err = r == Z_STREAM_END && zs.total_out == olen ? 0 : EINVAL;
++	}
++	if (err == 0) {
++		err = rootfix_write(path, out, olen, mode, uid, gid, true, ctx);
++	} else {
++		printf("JOAN ROOTFIX: %s: zlib data does not inflate to %u bytes\n", path, olen);
++	}
++	kfree_data(out, olen);
++	return err;
++}
++
++/* EEXIST when there is nothing to remove (counted with "already present"). */
++static int
++rootfix_remove(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return EEXIST;
++	}
++	vnode_put(vp);
++	return unlink1(ctx, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++
++/*
++ * RFX_RENAME (0262): move path to the path in data, if path exists and the target does not. The
++ * stock apps iOS stages in /private/var/staged_system_apps (its first-boot install of them fails
++ * on code signing here) go to /Applications this way (mkrootfix.py --stage-apps).
++ */
++static int
++rootfix_rename(const char *path, const uint8_t *data, uint32_t dlen, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (dlen < 2 || data[dlen - 1] != 0) {
++		return EINVAL;
++	}
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		printf("JOAN ROOTFIX: rename %s: not there, skipped\n", path);
++		return EEXIST;
++	}
++	vnode_put(vp);
++	if (vnode_lookup((const char *)data, 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		printf("JOAN ROOTFIX: rename %s: %s already exists, skipped\n", path, (const char *)data);
++		return EEXIST;
++	}
++	return joan_rename(path, (const char *)data, ctx);
++}
++
++static const uint8_t *rootfix_blob;
++static uint64_t rootfix_len;
++static int rootfix_chan;
++
++static void
++rootfix_apply(void)
++{
++	const uint8_t *b = rootfix_blob, *end = b + rootfix_len;
++	const uint32_t *h = (const uint32_t *)b;
++	uint32_t count = h[1], done = 0, skipped = 0, failed = 0;
++	vfs_context_t ctx = vfs_context_kernel();
++	const uint8_t *p = b + 8;
++	const char *once = NULL;
++	for (uint32_t i = 0; i < count; i++) {
++		if (p + 24 > end) {
++			printf("JOAN ROOTFIX: blob truncated at record %u\n", i);
++			break;
++		}
++		const uint32_t *r = (const uint32_t *)p;
++		uint32_t op = r[0], mode = r[1], uid = r[2], gid = r[3], plen = r[4], dlen = r[5];
++		const char *path = (const char *)(p + 24);
++		const uint8_t *data = p + 24 + ((plen + 3u) & ~3u);
++		p = data + ((dlen + 3u) & ~3u);
++		if (p > end || plen == 0 || path[plen - 1] != '\0' || path[0] != '/') {
++			printf("JOAN ROOTFIX: bad record %u\n", i);
++			break;
++		}
++		char pbuf[256];
++		const char *rawpath = path;
++		if ((path = rootfix_path(rawpath, pbuf, sizeof(pbuf))) == NULL) {
++			printf("JOAN ROOTFIX: %s: no IOPlatformUUID\n", rawpath);
++			failed++;
++			continue;
++		}
++		if (op == RFX_ONCE) {
++			vnode_t vp = NULLVP;
++			if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++				vnode_put(vp);
++				break;          /* done on an earlier boot */
++			}
++			once = rawpath;
++			continue;
++		}
++		int err = op == RFX_MKDIR ? rootfix_mkdir(path, mode, uid, gid, ctx) :
++		    op == RFX_RENAME ? rootfix_rename(path, data, dlen, ctx) :
++		    op == RFX_REMOVE ? rootfix_remove(path, ctx) :
++		    op == RFX_CREATE_Z ? rootfix_create_z(path, data, dlen, mode, uid, gid, ctx) :
++		    (op == RFX_WRITE || op == RFX_CREATE) ?
++		    rootfix_write(path, data, dlen, mode, uid, gid, op == RFX_CREATE, ctx) : EINVAL;
++		if (err == 0) {
++			done++;
++		} else if (err == EEXIST) {
++			skipped++;
++		} else {
++			failed++;
++		}
++		if (err != EEXIST) {
++			printf("JOAN ROOTFIX: %s %s (%u bytes, %o %u:%u): %s%d\n",
++			    op == RFX_MKDIR ? "mkdir" : op == RFX_REMOVE ? "remove" : op == RFX_CREATE ? "create" :
++			    op == RFX_CREATE_Z ? "create (zlib)" : op == RFX_RENAME ? "rename" : "write",
++			    path, dlen, mode,
++			    uid, gid, err ? "error " : "ok ", err);
++		}
++	}
++	if (once != NULL && failed == 0) {
++		int err = rootfix_write(once, (const uint8_t *)"1", 1, 0644, 0, 0, false, ctx);
++		printf("JOAN ROOTFIX: one-time changes done (%s): %d\n", once, err);
++	}
++	printf("JOAN ROOTFIX: %u records: %u written, %u already present, %u failed\n", count, done, skipped, failed);
++}
++
++/*
++ * Boots 26-27: the root comes up read-only, launchd's boot tasks remount it read-write
++ * (mount -uw /), and an update from here fails: HFS takes local mount args, which
++ * mount_common copies in, and bsdinit_task runs as the init process (copyin from a kernel
++ * address: EFAULT). So wait for launchd's remount and write then. launchd.plist edits take
++ * effect from the next boot (the root persists); prefs are in place before SpringBoard.
++ */
++static void
++rootfix_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	unsigned waited = 0;
++	while (rootvnode == NULLVP || vfs_isrdonly(vnode_mount(rootvnode))) {
++		if (waited >= 120 * 20) {
++			printf("JOAN ROOTFIX: root still read-only after 120 s, nothing written\n");
++			return;         /* a kernel thread ends by returning */
++		}
++		/* 50 ms: launchd_cache_loader reads launchd.plist ~1.3 s after the remount (boot 28) */
++		(void)tsleep(&rootfix_chan, PZERO, "rootfix", hz / 20);
++		waited++;
++	}
++	printf("JOAN ROOTFIX: root read-write after %u ms\n", waited * 50);
++	rootfix_apply();
++}
++
++void
++joan_rootfix(void)
++{
++	int enabled = 1;
++	DTEntry node;
++	uint64_t const *v;
++	unsigned int size;
++	thread_t thread;
++	(void)PE_parse_boot_argn("joanrootfix", &enabled, sizeof(enabled));
++	if (!enabled || SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "ROOTFIX", (void const **)&v, &size) != kSuccess || size != 16) {
++		printf("JOAN ROOTFIX: %s\n", enabled ? "no ROOTFIX blob in the payload" : "disabled");
++		return;
++	}
++	rootfix_blob = (const uint8_t *)phystokv(v[0]);
++	rootfix_len = v[1];
++	const uint32_t *h = (const uint32_t *)rootfix_blob;
++	if (rootfix_len < 8 || h[0] != RFX_MAGIC) {
++		printf("JOAN ROOTFIX: bad blob (len %llu magic %#x)\n", rootfix_len, rootfix_len >= 4 ? h[0] : 0);
++		return;
++	}
++	if (kernel_thread_start(rootfix_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("JOAN ROOTFIX: no thread\n");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 90e68bb..869b04c 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14579,3 +14579,26 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ 
+ 	return error;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* bsd/kern/joan_rootfix.c: mkdir with a kernel-space path (mkdir1at is static). */
++int joan_mkdir(const char *path, int mode, vfs_context_t ctx);
++int
++joan_mkdir(const char *path, int mode, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(ctx, CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++
++/* bsd/kern/joan_rootfix.c: rename with kernel-space paths (renameat_internal is static). */
++int joan_rename(const char *from, const char *to, vfs_context_t ctx);
++int
++joan_rename(const char *from, const char *to, vfs_context_t ctx)
++{
++	return renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to),
++	           UIO_SYSSPACE, 0);
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 9969739..6127188 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -14,6 +14,8 @@
+ #include <pexpert/pexpert.h>
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
++/* bsd/dev/joan_input.c */
++extern "C" bool joan_pmic_read(unsigned ppid, uint8_t addr, uint8_t *out);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
+ class SweetBattery : public IOPMPowerSource {
+@@ -33,6 +35,15 @@ private:
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	    bool capable, bool charging, bool full, bool measured, bool currentValid);
+ 	void poll(void);
++	void pollPMI8998(void);
++	int fTemp;
++	bool fTempValid;
++	unsigned fPolls;
++	uint8_t fLastRegs[6];
++	static bool reg(uint16_t address, uint8_t *value)
++	{
++		return joan_pmic_read(0x200u | (address >> 8), (uint8_t)address, value);   /* PMI8998: SID 2 */
++	}
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static bool readWord(unsigned address, uint16_t *value);
+@@ -72,6 +83,10 @@ SweetBattery::init(OSDictionary *dictionary)
+ 		}
+ 	}
+ 	fLastMode = -1;
++	fTemp = 2500;
++	fTempValid = false;
++	fPolls = 0;
++	fLastRegs[5] = 0xff;
+ 	return true;
+ }
+ 
+@@ -101,11 +116,11 @@ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	/* Use consistent mAh units (LG V30: 3300 mAh). powerd computes C*100/M. */
++	const unsigned capacity = (3300u * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(3300);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -119,15 +134,15 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", 3300);
++	putNumber("DesignCapacity", 3300);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	/* iOS battery convention: centidegrees C; 25 C unless the gauge measured it. */
++	putNumber("Temperature", (UInt32)fTemp);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured);
+-	putBool("SweetBatteryTemperatureEstimated", true);
++	putBool("SweetBatteryTemperatureEstimated", !fTempValid);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -137,7 +152,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, 3300, mv, (UInt32)ma, 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -203,47 +218,59 @@ SweetBattery::estimatePercent(unsigned mv)
+ 	return 100;
+ }
+ 
++/* LG V30: PMI8998 fuel gauge, read only (registers as in 0257 of the Pixel 2 XL port). */
+ void
+-SweetBattery::poll(void)
++SweetBattery::pollPMI8998(void)
+ {
+-	uint8_t type, present, usb, path, charger, error, temperature;
+-	uint16_t rawVoltage;
+-	bool valid = fReal &&
+-	    !sweet_spmi_read(0, 0x4804, &type) && type == 0x0d &&
+-	    !sweet_spmi_read(0, 0x4808, &present) && (present & 1u) &&
+-	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
+-	    !sweet_spmi_read(0, 0x1310, &usb) &&
+-	    !sweet_spmi_read(0, 0x110b, &path) &&
+-	    !sweet_spmi_read(0, 0x1006, &charger) &&
+-	    !sweet_spmi_read(0, 0x1007, &error) &&
+-	    !sweet_spmi_read(0, 0x100d, &temperature);
+-	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
+-	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+-	valid = valid && mv >= 2800 && mv <= 4600;
+-	if (!valid) {
++	uint8_t soc = 0, cp = 0, v0 = 0, v1 = 0, i0 = 0, i1 = 0, t0 = 0, t1 = 0, usb = 0, chg = 0;
++	bool valid = fReal;
++	/* Linux fg_get_msoc_raw: the two copies must match. */
++	for (int i = 0; valid && i < 5; i++) {
++		valid = reg(0x4009, &soc) && reg(0x400a, &cp);
++		if (valid && soc == cp) {
++			break;
++		}
++		valid = valid && i < 4;
++	}
++	int step = !valid ? 1 : !(reg(0x41a0, &v0) && reg(0x41a1, &v1)) ? 2 :
++	    !(reg(0x41a2, &i0) && reg(0x41a3, &i1)) ? 3 : !(reg(0x4150, &t0) && reg(0x4151, &t1)) ? 4 :
++	    !reg(0x1310, &usb) ? 5 : !reg(0x1006, &chg) ? 6 : 0;
++	static int logged;
++	if (fReal && step != 0 && logged < 10) {
++		logged++;
++		IOLog("SWEET BATTERY: PMI8998 read failed at step %d\n", step);
++	}
++	if (step != 0) {
++		fTempValid = false;
++		fTemp = 2500;
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
++	unsigned percent = ((unsigned)soc * 100u + 127u) / 255u;
++	unsigned mv = (unsigned)((((uint64_t)v1 << 8 | v0) * 122070u) / 1000000u);
++	int ua = (int)((int64_t)(int16_t)((uint16_t)i1 << 8 | i0) * 488281 / 1000);
++	int ma = -ua / 1000;                            /* iOS: negative while discharging */
++	int kelvin = (((t1 & 7) << 8 | t0) + 2) / 4;
++	fTemp = (kelvin - 273) * 100;
++	fTempValid = true;
+ 	bool external = (usb & 0x10u) != 0;
+-	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
+-	unsigned state = charger & 7u;
+-	bool charging = capable && state >= 1 && state <= 4 &&
+-	    !(error & 2u) && !(temperature & 0x0cu);
+-	/* Inhibit (0) does not by itself establish full capacity. */
+-	bool full = external && state == 5 && !(error & 2u);
+-	int ma = 0;
+-	uint8_t subtype;
+-	uint16_t rawCurrent;
+-	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
+-	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
+-	    rawCurrent != 0x8000;
+-	if (currentValid) {
+-		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
+-		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
+-		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
++	unsigned st = chg & 7u;
++	bool full = st == 5 || st == 6;
++	bool charging = external && st <= 4;
++	uint8_t regs[6] = {soc, usb, chg, 0, 0, 0};
++	if (memcmp(regs, fLastRegs, sizeof(regs)) != 0 || fPolls % 12 == 0) {
++		IOLog("SWEET BATTERY: soc 0x%02x = %u%% %u mV %d mA %d C usb rt 0x%02x chgr 0x%02x -> external %d "
++		    "charging %d full %d\n", soc, percent, mv, ma, kelvin - 273, usb, chg, external, charging, full);
++		memcpy(fLastRegs, regs, sizeof(regs));
+ 	}
+-	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
+-	    charging, full, true, currentValid);
++	fPolls++;
++	publish(percent, mv, ma, external, external, charging, full, true, true);
++}
++
++void
++SweetBattery::poll(void)
++{
++	pollPMI8998();
+ }
+ 
+ void
+@@ -262,9 +289,9 @@ SweetBattery::start(IOService *provider)
+ 	if (!IOPMPowerSource::start(provider)) {
+ 		return false;
+ 	}
+-	int real = 0;
++	int real = 1;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+-	fReal = real == 1 && sweet_spmi_init() == 0;
++	fReal = real == 1;
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a3ca6dd..c78d294 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -37,8 +37,11 @@
+ #include "SweetSurface.h"
+ 
+ /* bsd/dev/joan_blit.c */
+-extern "C" int joan_blit(unsigned char *pix, unsigned rb, unsigned pw, unsigned ph, const unsigned char *src,
+-    unsigned bpr, int lx, int ly, int w, int h);
++extern "C" int joan_blit_setup(unsigned char *pix, unsigned rb, unsigned pw, unsigned ph, int sw, int sh);
++extern "C" int joan_blit(const unsigned char *src, unsigned bpr, int lx, int ly, int w, int h);
++extern "C" void joan_blit_invalidate(void);
++extern "C" void joan_set_brightness(unsigned level);
++extern "C" int joan_display_off;        /* joan_input.c polls slower while set */
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ #if defined(SWEET)
+@@ -152,6 +155,141 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++/*
++ * Panel brightness for CoreBrightness (backboardd): it takes the service
++ * with backlight-control = true that conforms to AppleARMBacklight, and sets
++ * {brightness = ceil(level * (max - min)) + min, FadePeriod = seconds as
++ * 16.16, backlight-level} with IORegistryEntrySetCFProperties, min and max
++ * from IODisplayParameters. LG V30: the level dims the pixels
++ * (joan_blit.c, OLED); the fade is stepped here every 16 ms, on its own work
++ * loop (a DCS write waits for the frame being sent). It is what fades the
++ * screen out before display sleep. Boot-arg sweetbl=0 leaves it out.
++ */
++#define SWEET_BL_MAX            255
++#define SWEET_BL_STEP_MS        40
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++
++	IOWorkLoop         *fWL;
++	IOTimerEventSource *fFade;
++	bool                fKnown;         /* fLevel is what the panel has */
++	uint32_t            fLevel, fFrom, fTo;
++	uint64_t            fStart, fPeriod;        /* abs time */
++	uint32_t            fLogged;
++
++	static void fadeStep(OSObject *owner, IOTimerEventSource *sender);
++	void apply(uint32_t level);
++	void publish(uint32_t level);
++
++public:
++	bool startBacklight(void);
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++void
++AppleARMBacklight::publish(uint32_t level)
++{
++	OSDictionary *b = OSDictionary::withCapacity(3);
++	OSDictionary *p = OSDictionary::withCapacity(1);
++	if (b != NULL && p != NULL) {
++		OSNumber *n;
++		n = OSNumber::withNumber(0ULL, 32); b->setObject("min", n); OSSafeReleaseNULL(n);
++		n = OSNumber::withNumber(SWEET_BL_MAX, 32); b->setObject("max", n); OSSafeReleaseNULL(n);
++		n = OSNumber::withNumber(level, 32); b->setObject("value", n); OSSafeReleaseNULL(n);
++		p->setObject("brightness", b);
++		setProperty("IODisplayParameters", p);
++	}
++	OSSafeReleaseNULL(b);
++	OSSafeReleaseNULL(p);
++}
++
++bool
++AppleARMBacklight::startBacklight(void)
++{
++	fWL = IOWorkLoop::workLoop();
++	fFade = IOTimerEventSource::timerEventSource(this, &AppleARMBacklight::fadeStep);
++	if (fWL == NULL || fFade == NULL || fWL->addEventSource(fFade) != kIOReturnSuccess) {
++		return false;
++	}
++	fLevel = SWEET_BL_MAX;
++	setProperty("backlight-control", true);
++	publish(fLevel);
++	registerService();
++	return true;
++}
++
++/* fWL gate held. */
++void
++AppleARMBacklight::apply(uint32_t level)
++{
++	if (fKnown && level == fLevel) {
++		return;
++	}
++	bool ok = true;
++	joan_set_brightness(level);
++	if (!ok || !fKnown) {
++		IOLog("SWEET BL: panel level %u %s\n", level, ok ? "set" : "FAILED (no DSI command done)");
++	}
++	fKnown = true;
++	fLevel = level;
++}
++
++void
++AppleARMBacklight::fadeStep(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleARMBacklight *bl = (AppleARMBacklight *)owner;
++	uint64_t t = mach_absolute_time() - bl->fStart;
++	uint32_t level = bl->fTo;
++	if (t < bl->fPeriod) {
++		level = (uint32_t)((int64_t)bl->fFrom +
++		    ((int64_t)bl->fTo - (int64_t)bl->fFrom) * (int64_t)t / (int64_t)bl->fPeriod);
++	}
++	bl->apply(level);
++	if (level != bl->fTo) {
++		sender->setTimeoutMS(SWEET_BL_STEP_MS);
++	}
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	if (d == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSNumber *b = OSDynamicCast(OSNumber, d->getObject("brightness"));
++	OSNumber *f = OSDynamicCast(OSNumber, d->getObject("FadePeriod"));
++	if (fLogged < 40) {
++		fLogged++;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		OSNumber *l = OSDynamicCast(OSNumber, d->getObject("backlight-level"));
++		IOLog("SWEET BL: %s sets %u keys: brightness %d FadePeriod %d backlight-level %d\n", name,
++		    d->getCount(), b ? (int)b->unsigned32BitValue() : -1, f ? (int)f->unsigned32BitValue() : -1,
++		    l ? (int)l->unsigned32BitValue() : -1);
++	}
++	if (b == NULL) {
++		return kIOReturnSuccess;
++	}
++	int32_t v = (int32_t)b->unsigned32BitValue();
++	uint32_t to = v < 0 ? 0 : MIN((uint32_t)v, SWEET_BL_MAX);
++	uint64_t ms = f != NULL ? ((uint64_t)f->unsigned32BitValue() * 1000) >> 16 : 0;
++	fWL->runActionBlock(^IOReturn (void) {
++		fFade->cancelTimeout();
++		fFrom = fLevel;
++		fTo = to;
++		fStart = mach_absolute_time();
++		nanoseconds_to_absolutetime(MIN(ms, 5000ULL) * NSEC_PER_MSEC, &fPeriod);
++		fadeStep(this, fFade);
++		return kIOReturnSuccess;
++	});
++	publish(to);
++	return kIOReturnSuccess;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -177,6 +315,9 @@ AppleCLCD::start(IOService *provider)
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+ 	}
++	/* LG V30: joanw=1179 joanh=2556 presents an iPhone 14 Pro screen; scaled to the panel either way */
++	(void)PE_parse_boot_argn("joanw", &fLogicalW, sizeof(fLogicalW));
++	(void)PE_parse_boot_argn("joanh", &fLogicalH, sizeof(fLogicalH));
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	fLock = IOLockAlloc();
+@@ -190,6 +331,9 @@ AppleCLCD::start(IOService *provider)
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
++	if (!native && !joan_blit_setup((unsigned char *)fPixels, fRowBytes, fWidth, fHeight, (int)fLogicalW, (int)fLogicalH)) {
++		IOLog("SWEET FB: no full-screen scaling\n");
++	}
+ 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+ 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+ 		IOLog("SWEET FB: no vsync timer\n");
+@@ -204,6 +348,13 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
++	int bl_on = 1;
++	PE_parse_boot_argn("sweetbl", &bl_on, sizeof(bl_on));
++	AppleARMBacklight *bl = bl_on ? OSTypeAlloc(AppleARMBacklight) : NULL;
++	if (bl != NULL && bl->init() && bl->attach(this) && !bl->startBacklight()) {
++		IOLog("SWEET BL: setup failed\n");
++	}
++	OSSafeReleaseNULL(bl);
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
+@@ -242,7 +393,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		sender->setTimeoutUS(step <= 6 ? SWEET_FB_VSYNC_US : 100000);  /* black: let the CPU sleep */
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+@@ -393,9 +544,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
+-		if (src != 0 && bpe == 4 && !joan_blit((unsigned char *)fPixels, fRowBytes, fWidth, fHeight,
+-		    (const unsigned char *)(src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4),
+-		    s->bytesPerRow, dx + fOffX, dy + fOffY, w, h)) {
++		if (src != 0 && bpe == 4 && !joan_blit((const unsigned char *)(src + s->offset + (uint64_t)sy * s->bytesPerRow +
++		    (uint64_t)sx * 4), s->bytesPerRow, dx + fOffX, dy + fOffY, w, h)) {
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+@@ -545,6 +695,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
++				joan_blit_invalidate();
++				joan_display_off = off;
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
