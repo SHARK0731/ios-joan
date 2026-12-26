@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/joan_blit.c b/bsd/dev/joan_blit.c
-index 2bdc33f..dfeeaa2 100644
+index 2bdc33f..0d67727 100644
 --- a/bsd/dev/joan_blit.c
 +++ b/bsd/dev/joan_blit.c
 @@ -40,7 +40,7 @@ static inline v16 dim(v16 p,v16 m){v16 lo,hi,d;
@@ -11,6 +11,40 @@ index 2bdc33f..dfeeaa2 100644
  	for(int x=4*k;x<DW;x++){u32 q=(u32)x*(u32)J.sw,o=q/DW,w=(q%DW)*128/DW;d[x]=mix1(s[o],s[o+1<(u32)J.sw?o+1:o],w);} }
  static void vrow(const u32*a,const u32*b,u32 w,u32*d){
  	v16 vw=(v16){0}+(u8)w;
+@@ -96,4 +96,33 @@ joan_blit(const u8*src,u32 bpr,int lx,int ly,int w,int h){
+ 	for(int y=0;y<h;y++)if(cpdiff(J.shadow+(u64)(ly+y)*J.sw+lx,(const u32*)(src+(u64)y*bpr),w)){J.dirty[ly+y]=1;any=1;}
+ 	J.have=1; if(any||all)redraw(all);
+ 	IOLockUnlock(J.lock); return 1; }
++#ifndef HOSTTEST
++#include <pexpert/pexpert.h>
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++/*
++ * The panel's own light level (LG SW43402, bl_ctrl_dcs: one-byte DCS 0x51). The boot loader leaves it at
++ * LG's default, about half (blmap[158] = 134); 239 is the highest value LG uses outside direct sun. Sent once;
++ * the brightness slider stays with joan_set_brightness. The command goes through DSI0's CMD_DMA_TPG FIFO
++ * as in Linux mdss_dsi_cmd_dma_tpg_tx (sequence tested on the same panel by ios-taimen 0168/0260), in the
++ * gap between two frames. Boot-arg joanbl=N (0: leave the panel alone).
++ */
++void joan_panel_level(void);
++void
++joan_panel_level(void){
++	int lv=239; (void)PE_parse_boot_argn("joanbl",&lv,sizeof(lv)); if(lv<=0||lv>255)return;
++	volatile u32*d=(volatile u32*)ml_io_map(0xc994000,0x1000); if(!d){printf("JOAN BL: no DSI map\n");return;}
++	u32 rev=d[0],ctl=d[1]; if((ctl&5)!=5){printf("JOAN BL: DSI not in command mode (%#x %#x)\n",rev,ctl);return;}
++	int done=0;
++	for(int tries=0;tries<5&&!done;tries++){
++		int quiet=0,saw=0;
++		for(int i=0;i<4000;i++){u32 b=d[2]&(1u<<2);if(b)saw=1;else if(saw||i>3500){quiet=1;break;} IODelay(10);}	/* the end of a frame */
++		d[0x110/4]=d[0x110/4];	/* a done bit left by the boot loader */
++		d[0x15c/4]=3u<<16|1u<<2|1u<<1; d[0x17c/4]=1u<<31|0x15u<<16|(u32)lv<<8|0x51; d[0x17c/4]=0; d[0x4c/4]=4;
++		__asm__ volatile("dsb sy"); d[0x90/4]=1; __asm__ volatile("dsb sy");
++		for(int i=0;i<1000&&!done;i++){done=d[0x110/4]&1;if(!done)IODelay(50);}
++		u32 ic=d[0x110/4]; d[0x110/4]=ic;
++		d[0x1ec/4]=1; __asm__ volatile("dsb sy"); d[0x1ec/4]=0; d[0x15c/4]=0; __asm__ volatile("dsb sy");
++		printf("JOAN BL: panel level %d: %s (rev %#x ctl %#x status %#x int %#x gap %d/%d)\n",lv,done?"sent":"NOT sent",rev,ctl,d[2],ic,saw,quiet);
++		if(!done)IOSleep(100); } }
++#endif
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 index 089b3e7..a8db4f2 100644
 --- a/bsd/dev/sweet_ufs.c
@@ -183,3 +217,25 @@ index 079539e..00727e1 100644
  	return true;
  }
  
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c78d294..e030b1b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -41,6 +41,7 @@ extern "C" int joan_blit_setup(unsigned char *pix, unsigned rb, unsigned pw, uns
+ extern "C" int joan_blit(const unsigned char *src, unsigned bpr, int lx, int ly, int w, int h);
+ extern "C" void joan_blit_invalidate(void);
+ extern "C" void joan_set_brightness(unsigned level);
++extern "C" void joan_panel_level(void);
+ extern "C" int joan_display_off;        /* joan_input.c polls slower while set */
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+@@ -230,6 +231,9 @@ AppleARMBacklight::apply(uint32_t level)
+ 	}
+ 	bool ok = true;
+ 	joan_set_brightness(level);
++	if (!fKnown) {
++		joan_panel_level();             /* the panel itself to full light, once */
++	}
+ 	if (!ok || !fKnown) {
+ 		IOLog("SWEET BL: panel level %u %s\n", level, ok ? "set" : "FAILED (no DSI command done)");
+ 	}
