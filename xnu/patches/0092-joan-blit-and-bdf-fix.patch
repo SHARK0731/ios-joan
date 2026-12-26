@@ -46,10 +46,31 @@ index 2bdc33f..0d67727 100644
 +#endif
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/joan_clock.c b/bsd/dev/joan_clock.c
-index 0b14f2f..09ded6d 100644
+index 0b14f2f..e686eee 100644
 --- a/bsd/dev/joan_clock.c
 +++ b/bsd/dev/joan_clock.c
-@@ -277,6 +277,55 @@ joan_gold_watch(void)
+@@ -10,6 +10,7 @@
+ #include <sys/systm.h>
+ #include <kern/thread.h>
+ #include <kern/processor.h>
++#include <os/atomic_private.h>
+ #include <kern/kalloc.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
+@@ -105,9 +106,12 @@ joan_gold_mux(uint32_t src_div)
+ 	return tg_poll(tg_mux, 0x50, 1u, 0u, 500);
+ }
+ 
++extern uint64_t joan_fast_map;        /* osfmk/kern/sched_prim.c: joanamp placement (ios-taimen 0248) */
++
+ static void
+ joan_gold_park(const char *why)
+ {
++	os_atomic_store(&joan_fast_map, 0, relaxed);     /* parked gold is slower than silver */
+ 	bool ok = joan_gold_mux(TG_CFG_GPLL0);
+ 	tg_mhz = 0;
+ 	printf("JOAN CLK: gold back on GPLL0 (%s): %s\n", why, ok ? "ok" : "mux update timeout");
+@@ -277,6 +281,55 @@ joan_gold_watch(void)
  	}
  }
  
@@ -105,10 +126,14 @@ index 0b14f2f..09ded6d 100644
  static void
  joan_clock_thread(__unused void *arg, __unused wait_result_t wr)
  {
-@@ -314,6 +363,7 @@ joan_clock_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -314,6 +367,11 @@ joan_clock_thread(__unused void *arg, __unused wait_result_t wr)
  		}
  		joan_gold((unsigned)gold);
  	}
++	if (tg_mhz != 0) {
++		os_atomic_store(&joan_fast_map, 0xf0ull, relaxed);      /* gold: cpu 4-7 */
++		printf("JOAN SCHED: gold cpus 4-7 at %u MHz, first choice with joanamp=1\n", (unsigned)tg_mhz);
++	}
 +	joan_ddr();
  	while (tg_mhz != 0) {
  		joan_gold_watch();
@@ -307,3 +332,64 @@ index c78d294..e030b1b 100644
  	if (!ok || !fKnown) {
  		IOLog("SWEET BL: panel level %u %s\n", level, ok ? "set" : "FAILED (no DSI command done)");
  	}
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..bb2a4a5 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -249,6 +249,30 @@ rt_runq_is_low_latency(processor_set_t pset)
+ 
+ TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * joanamp=1 (0248; docs/taimen-amp-plan.md 2.C level 1 on the amp-plan branch): one pset
++ * spans silver (cpu 0-3) and gold (4-7), and the idle search takes the lowest idle CPU, a silver
++ * one. Level 1 narrows the idle choice: gold for threads above utility priority (UI, the CA
++ * render server, kernel threads), silver for utility and background, any idle CPU when the
++ * preferred cluster has none. joan_fast_map: the gold CPUs while gold runs at full clock
++ * (bsd/dev/joan_clock.c sets it after the ramp and clears it when gold is parked).
++ */
++uint64_t joan_fast_map;
++static TUNABLE(int, joan_amp_level, "joanamp", 0);
++
++static inline uint64_t
++joan_amp_prefer(uint64_t map, int pri)
++{
++	uint64_t fast = os_atomic_load(&joan_fast_map, relaxed);
++	if (joan_amp_level == 0 || fast == 0) {
++		return map;
++	}
++	uint64_t want = pri <= BASEPRI_UTILITY ? (map & ~fast) : (map & fast);
++	return want ? want : map;
++}
++#endif
++
+ #define         DEFAULT_PREEMPTION_RATE         100             /* (1/s) */
+ TUNABLE(int, default_preemption_rate, "preempt", DEFAULT_PREEMPTION_RATE);
+ 
+@@ -5083,6 +5107,15 @@ choose_processor(
+ 				 * idle processor. The platform layer had an opportunity to provide
+ 				 * the "least cost idle" processor above.
+ 				 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++				/* not of the preferred cluster while one of those is idle: search instead */
++				if (thread->sched_pri < BASEPRI_RTQUEUES && joan_amp_level > 0 &&
++				    !((joan_amp_prefer(pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map &
++				    pset->recommended_bitmask, thread->sched_pri) >> processor->cpu_id) & 1)) {
++					processor = PROCESSOR_NULL;
++					break;
++				}
++#endif
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
+ 					return processor;
+ 				}
+@@ -5245,6 +5278,9 @@ no_available_cpus:
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+ 		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		idle_primary_map = joan_amp_prefer(idle_primary_map, thread->sched_pri);
++#endif
+ 
+ 		int cpuid = lsb_first(idle_primary_map);
+ 		if (cpuid >= 0) {
