@@ -1391,3 +1391,16 @@ index a3ca6dd..c78d294 100644
  			}
  			IOLockUnlock(fFB->fLock);
  			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index fc76aba..f0cae0d 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -1073,7 +1073,7 @@ Lsweet_mmu_on:
+ 	MOV64	x2, (SCTLR_A_ENABLED | SCTLR_WXN_ENABLED)
+ 	bic		x1, x1, x2
+ 	/* UCI/UCT/DZE: user-space cache maintenance, CTR_EL0 and dc zva, as in SCTLR_EL1_DEFAULT */
+-	MOV64	x2, (SCTLR_M_ENABLED | SCTLR_C_ENABLED | SCTLR_I_ENABLED | SCTLR_UCI_ENABLED | SCTLR_UCT_ENABLED | SCTLR_DZE_ENABLED)
++	MOV64	x2, (SCTLR_M_ENABLED | SCTLR_C_ENABLED | SCTLR_I_ENABLED | SCTLR_UCI_ENABLED | SCTLR_UCT_ENABLED | SCTLR_DZE_ENABLED | SCTLR_nTWE_WFE_ENABLED)
+ 	orr		x1, x1, x2
+ 	msr		SCTLR_EL1, x1
+ 	isb		sy
