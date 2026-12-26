@@ -45,6 +45,74 @@ index 2bdc33f..0d67727 100644
 +		if(!done)IOSleep(100); } }
 +#endif
  #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/joan_clock.c b/bsd/dev/joan_clock.c
+index 0b14f2f..09ded6d 100644
+--- a/bsd/dev/joan_clock.c
++++ b/bsd/dev/joan_clock.c
+@@ -277,6 +277,55 @@ joan_gold_watch(void)
+ 	}
+ }
+ 
++/*
++ * Memory speed (boot-arg joanddr=MHZ, e.g. 1804): the boot loader leaves the DDR below its top rate. Every
++ * RPM clock is voted to its maximum, RPM clock scaling is turned on, then the DDR rate (ios-taimen 0224; the
++ * scaling step ran on the V30 with the Wi-Fi tests v9 and v11).
++ */
++extern bool sweet_rpm_clk_scaling(void);
++extern bool sweet_rpm_clk(uint32_t type, uint32_t id, uint32_t khz);
++bool joan_rpm_scaled;
++
++static uint64_t
++joan_copy_mbs(void)
++{
++	enum { SZ = 4 << 20 };
++	uint8_t *a = IOMallocData(SZ), *b = IOMallocData(SZ);
++	uint64_t mbs = 0;
++	if (a != NULL && b != NULL) {
++		memset(a, 1, SZ);
++		memset(b, 2, SZ);
++		uint64_t t = mach_absolute_time();
++		for (int i = 0; i < 8; i++) {
++			memcpy(b, a, SZ);
++		}
++		t = perf_ns(mach_absolute_time() - t);
++		mbs = t != 0 ? (uint64_t)SZ * 8 * 1000 / t : 0;
++	}
++	if (a != NULL) {
++		IOFreeData(a, SZ);
++	}
++	if (b != NULL) {
++		IOFreeData(b, SZ);
++	}
++	return mbs;
++}
++
++static void
++joan_ddr(void)
++{
++	int ddr = 0;
++	(void)PE_parse_boot_argn("joanddr", &ddr, sizeof(ddr));
++	if (ddr < 200 || ddr > 1804) {
++		return;
++	}
++	uint64_t before = joan_copy_mbs();
++	joan_rpm_scaled = sweet_rpm_clk_scaling();
++	bool ok = joan_rpm_scaled && sweet_rpm_clk(0x326b6c63u, 0, (uint32_t)ddr * 1000u);   /* clk2 0: bimc */
++	IOSleep(50);
++	printf("JOAN DDR: %d MHz vote %s; copy %llu -> %llu MB/s\n", ddr, ok ? "ok" : "FAILED", before, joan_copy_mbs());
++}
++
+ static void
+ joan_clock_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -314,6 +363,7 @@ joan_clock_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		joan_gold((unsigned)gold);
+ 	}
++	joan_ddr();
+ 	while (tg_mhz != 0) {
+ 		joan_gold_watch();
+ 		IOSleep(2000);
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 index 089b3e7..a8db4f2 100644
 --- a/bsd/dev/sweet_ufs.c
