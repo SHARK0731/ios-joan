@@ -1,0 +1,189 @@
+diff --git a/bsd/dev/joan_wlan.c b/bsd/dev/joan_wlan.c
+index dc23020..42a9bb4 100644
+--- a/bsd/dev/joan_wlan.c
++++ b/bsd/dev/joan_wlan.c
+@@ -90,6 +90,9 @@ wl_ms(void)
+ 	return ns / 1000000;
+ }
+ 
++/* every line of this file with the time, for the order of events in the log */
++#define printf(fmt, ...) (printf)("%llu ms " fmt, wl_ms(), ##__VA_ARGS__)
++
+ static uint32_t wl_htt_rx;                      /* MSDUs received */
+ static int32_t wl_txc_id = -1;                  /* last data tx completion: slot, status */
+ static uint16_t wl_txc_n;
+@@ -466,6 +469,7 @@ scan:
+ #define WMI_VDEV_INSTALL_KEY_CMDID      0x5009u
+ #define WMI_PEER_CREATE_CMDID           0x6001u
+ #define WMI_PEER_DELETE_CMDID           0x6002u
++#define WMI_PEER_FLUSH_TIDS_CMDID       0x6003u
+ #define WMI_PEER_SET_PARAM_CMDID        0x6004u
+ #define WMI_PEER_ASSOC_CMDID            0x6005u
+ #define WMI_STA_PS_MODE_CMDID           0x9001u
+@@ -481,6 +485,7 @@ scan:
+ #define TAG_INSTALL_KEY                 0x60u
+ #define TAG_PEER_CREATE                 0x61u
+ #define TAG_PEER_DELETE                 0x62u
++#define TAG_PEER_FLUSH_TIDS             0x63u
+ #define TAG_PEER_SET_PARAM              0x64u
+ #define TAG_PEER_ASSOC                  0x65u
+ #define TAG_VHT_RATE_SET                0x66u
+@@ -805,6 +810,8 @@ wl_rsn_check(void)
+ 
+ /* The PTK (KCK, KEK, TK) and the AP's last replay counter, for group rekeys. */
+ static uint8_t wl_ptk[48], wl_replay[8];
++static uint8_t wl_msg4[EK_DATA], wl_anonce[32];         /* our last 4/4 and its handshake, for a repeated 3/4 */
++static bool wl_peer;                                    /* the firmware has a peer for wl_bss */
+ 
+ /* GTK KDE in unwrapped key data kd (len bytes): key and id; false if absent. */
+ static bool
+@@ -901,7 +908,15 @@ wl_4way(void)
+ 			memcpy(r + EK_REPLAY, e + EK_REPLAY, 8);
+ 			wl_hmac_sha1(ptk, 16, r, rl, NULL, 0, mic);
+ 			memcpy(r + EK_MIC, mic, 16);
+-			bool sent = wl_data_tx(wl_bss.bssid, 0x888e, r, rl) && wl_tx_wait(1000);
++			/*
++			 * As Linux: 4/4, then the keys at once. Waiting for the completion first (v19) got none in a second:
++			 * the firmware keeps 4/4 back until it has the key, the AP repeats 3/4, and taking the link down with
++			 * the frame still inside stopped the firmware.
++			 */
++			memcpy(wl_msg4, r, sizeof(wl_msg4));
++			memcpy(wl_anonce, anonce, sizeof(wl_anonce));
++			bool sent = wl_data_tx(wl_bss.bssid, 0x888e, r, rl);
++			(void)wl_tx_wait(30);
+ 			printf("JOAN WLAN: EAPOL 3/4 (info %#x, GTK %s id %u) -> 4/4 %s (tx status %u)\n", info, gtk_ok ? "ok" : "MISSING",
+ 			    gtk_id, sent ? "sent" : "SEND FAILED", wl_txc_status);
+ 			done = gtk_ok && wl_install_key(0, 0, ptk + 32, NULL) && wl_install_key(gtk_id, 1, gtk, rsc);
+@@ -936,6 +951,24 @@ wl_rekey(void)
+ 	if (e[1] != 3 || elen > n || elen < EK_DATA || EK_DATA + dlen > elen) {
+ 		return true;
+ 	}
++	if ((info & 0x1c8u) == 0x1c8u && memcmp(e + EK_NONCE, wl_anonce, 32) == 0) {
++		/* 3/4 of this same handshake again: the AP missed our 4/4. The keys are in already: only answer. */
++		memcpy(got, e + EK_MIC, 16);
++		bzero(e + EK_MIC, 16);
++		wl_hmac_sha1(wl_ptk, 16, e, elen, NULL, 0, mic);
++		if (memcmp(mic, got, 16) != 0) {
++			printf("JOAN WLAN: EAPOL 3/4 again: MIC mismatch, ignored\n");
++			return true;
++		}
++		memcpy(wl_replay, e + EK_REPLAY, 8);
++		memcpy(wl_msg4 + EK_REPLAY, e + EK_REPLAY, 8);
++		bzero(wl_msg4 + EK_MIC, 16);
++		wl_hmac_sha1(wl_ptk, 16, wl_msg4, sizeof(wl_msg4), NULL, 0, mic);
++		memcpy(wl_msg4 + EK_MIC, mic, 16);
++		bool again = wl_data_tx(wl_bss.bssid, 0x888e, wl_msg4, sizeof(wl_msg4));
++		printf("JOAN WLAN: EAPOL 3/4 again -> 4/4 again %s\n", again ? "sent" : "SEND FAILED");
++		return true;
++	}
+ 	if (info & 0x8u) {
+ 		printf("JOAN WLAN: EAPOL pairwise key info %#x while connected (PTK rekey)\n", info);
+ 		return false;
+@@ -1449,7 +1482,17 @@ wl_run(void)
+ static void
+ wl_leave(void)
+ {
+-	uint32_t v[3] = { 0, 0, 0 };
++	uint32_t v[3] = { 0, 0, 0 }, fl[4] = { 0, 0, 0, 0xffffffffu };
++	if (wl_peer) {                                  /* no frame of ours may be left inside (qcacld and ath10k flush too) */
++		wl_put_mac(&fl[1], wl_bss.bssid);
++		(void)wl_wmi_simple(WMI_PEER_FLUSH_TIDS_CMDID, TAG_PEER_FLUSH_TIDS, fl, 4);
++		for (uint64_t end = wl_ms() + 200; wl_ms() < end && wl_tx_id != wl_txc_n;) {
++			(void)wl_htc_poll(5);
++		}
++		printf("JOAN WLAN: leaving with %u frames out\n", (uint16_t)(wl_tx_id - wl_txc_n));
++		wl_txc_n = wl_tx_id;
++		wl_peer = false;
++	}
+ 	(void)wl_wmi_simple(WMI_VDEV_DOWN_CMDID, TAG_VDEV_DOWN, v, 1);
+ 	wl_put_mac(&v[1], wl_bss.bssid);
+ 	(void)wl_wmi_simple(WMI_PEER_DELETE_CMDID, TAG_PEER_DELETE, v, 3);
+@@ -1492,6 +1535,7 @@ wl_join(void)
+ 	if (!wl_wmi_simple(WMI_PEER_CREATE_CMDID, TAG_PEER_CREATE, pc, 4)) {
+ 		return false;
+ 	}
++	wl_peer = true;
+ 	for (int i = 0; i < 20; i++) {
+ 		(void)wl_htc_poll(10);                  /* HTT PEER_MAP */
+ 	}
+@@ -1591,7 +1635,8 @@ retry:
+ 	}
+ 	uint32_t up[4] = { 0, aid, 0, 0 };
+ 	wl_put_mac(&up[2], wl_bss.bssid);
+-	if (!wl_wmi_simple(WMI_VDEV_UP_CMDID, TAG_VDEV_UP, up, 4)) {
++	if (!wl_wmi_simple(WMI_VDEV_UP_CMDID, TAG_VDEV_UP, up, 4) ||
++	    !wl_wmi_simple(WMI_STA_PS_MODE_CMDID, TAG_STA_PS_MODE, ps, 2)) {      /* ath10k: after the association */
+ 		return false;
+ 	}
+ 
+diff --git a/iokit/Kernel/arm/JoanModem.cpp b/iokit/Kernel/arm/JoanModem.cpp
+index 8deeda0..23d3468 100644
+--- a/iokit/Kernel/arm/JoanModem.cpp
++++ b/iokit/Kernel/arm/JoanModem.cpp
+@@ -1133,6 +1133,10 @@ smp2p_create_out(struct smem_part_hdr *p)
+ }
+ 
+ /* The crash reason (item 421): the global heap on v11, else the apps<->mpss partition. */
++static bool radio_give, radio_owned;            /* see "hand-over" at the copy engines */
++static volatile bool radio_dead;
++static struct smem_part_hdr *g_part;
++
+ static void
+ mss_crash_reason(struct smem_part_hdr *part)
+ {
+@@ -1153,6 +1157,26 @@ mss_crash_reason(struct smem_part_hdr *part)
+ 	LOG("M4: modem crash reason (item %u, %u bytes): %s", ITEM_MSS_CRASH, sz, why != NULL ? buf : "(none)");
+ }
+ 
++/* The WLAN protection domain's own message: the subsystem restart reasons in SMEM (421 modem, 422 WCNSS...). */
++static void
++wlan_pd_reasons(void)
++{
++	for (uint32_t item = ITEM_MSS_CRASH; item < ITEM_MSS_CRASH + 5; item++) {
++		uint32_t sz = 0;
++		const char *why = (const char *)smem_global_get(item, &sz);
++		if (why == NULL && g_part != NULL) {
++			why = (const char *)smem_part_get(g_part, item, &sz);
++		}
++		char buf[160] = {};
++		for (unsigned i = 0; why != NULL && i < MIN(sz, (uint32_t)sizeof(buf) - 1) && why[i] != 0; i++) {
++			buf[i] = why[i] >= 0x20 && why[i] <= 0x7e ? why[i] : '.';
++		}
++		if (buf[0] != 0) {
++			LOG("M7: reason (item %u, %u bytes): %s", item, sz, buf);
++		}
++	}
++}
++
+ /* ---------------------------------------------------------------- M5: GLINK over SMEM, QRTR */
+ 
+ /*
+@@ -3385,6 +3409,11 @@ servreg_rx(const uint8_t *d, uint32_t len)
+ 		wm_tlv(&m, 0x02, &txn, 2);
+ 		sr_send(SRN_SET_ACK, &m);
+ 		LOG("M7: t=%u ms: servreg: %s state %#x, transaction %u: ACKed", g_ms, name, st, txn);
++		if (st == 0x0fffffff && radio_owned) {          /* SERVICE_STATE_DOWN: the WLAN firmware restarts, the modem lives */
++			LOG("M7: *** the WLAN firmware stopped ***");
++			radio_dead = true;
++			wlan_pd_reasons();
++		}
+ 	} else if (d[0] == QMI_RESP && msg == SRN_SET_ACK) {
+ 		uint16_t err = 0;
+ 		bool ok = w_result(d, len, &err);
+@@ -3688,8 +3717,6 @@ static uint64_t ce_rri_pa;
+ static bool ce_up;
+ 
+ /* joanwifi=11: after the HTT setup bsd/dev/joan_wlan.c's thread owns the copy engines, HTC, WMI and HTT */
+-static bool radio_give, radio_owned;
+-static volatile bool radio_dead;
+ extern "C" void joan_wlan_go(void);
+ extern "C" void joan_wlan_wmi(const uint8_t *p, uint32_t len);
+ extern "C" void joan_wlan_txdone(uint32_t status, uint32_t n, uint32_t last);
+@@ -4938,6 +4965,7 @@ m4(unsigned watch_s)
+ 	}
+ 	smem = (uint8_t *)smem_map->getVirtualAddress();
+ 	struct smem_part_hdr *part = smem_partition(HOST_APPS, HOST_MPSS);
++	g_part = part;
+ 	if (part == NULL) {
+ 		LOG("M4: no apps<->mpss SMEM partition");
+ 		return false;
