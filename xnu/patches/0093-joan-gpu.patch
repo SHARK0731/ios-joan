@@ -1,0 +1,4978 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index be2272b..511c568 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@ bsd/dev/joan_input.c			standard
+ bsd/dev/joan_blit.c			standard
+ bsd/dev/joan_clock.c			standard
+ bsd/dev/sweet_rpm.c			standard
++bsd/dev/sweet_gpu.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/joan_blit.c b/bsd/dev/joan_blit.c
+index 0d67727..d5eb72c 100644
+--- a/bsd/dev/joan_blit.c
++++ b/bsd/dev/joan_blit.c
+@@ -81,11 +81,15 @@ void
+ joan_blit_invalidate(void){J.force=1;}
+ /* level 0..255 from iOS. Pixel values are gamma coded: multiplier 72..256 of 256 (about 6 %..100 % light).
+  * Never black: turning the display off is a separate request. */
++int joan_gpu_frames;	/* the GPU draws the panel (SweetFramebuffer.cpp gpuPresent): no CPU redraw */
+ void joan_set_brightness(u32 level);
+ void
+ joan_set_brightness(u32 level){
+ 	if(level>255)level=255; u32 r=0;while((r+1)*(r+1)<=level*255)r++; u32 m=72+184*r/255; if(!J.lock){return;}
+-	IOLockLock(J.lock); if(m!=J.mul){J.mul=m;if(J.have&&!J.force)redraw(1);} IOLockUnlock(J.lock); }
++	IOLockLock(J.lock); if(m!=J.mul){J.mul=m;if(J.have&&!J.force&&!joan_gpu_frames)redraw(1);} IOLockUnlock(J.lock); }
++u32 joan_brightness_mul(void);
++u32
++joan_brightness_mul(void){return J.mul?J.mul:256;}
+ /* src: first pixel of the layer; lx,ly,w,h: layer in presented coordinates. Returns 0 when not set up (the caller copies 1:1). */
+ int joan_blit(const u8*src,u32 bpr,int lx,int ly,int w,int h);
+ int
+diff --git a/bsd/dev/joan_input.c b/bsd/dev/joan_input.c
+index 4ec4775..78964e1 100644
+--- a/bsd/dev/joan_input.c
++++ b/bsd/dev/joan_input.c
+@@ -82,6 +82,23 @@ joan_pmic_read(u32 ppid,u8 addr,u8*out){
+ 	for(i=0;i<8&&m[i].va&&m[i].ppid!=ppid;i++); if(i==8)return false;
+ 	if(!m[i].va){int n;for(n=0;n<512;n++)if((*(volatile u32*)(core+0x800+4*n)>>8&0xfff)==ppid)break; if(n==512)return false; m[i].ppid=ppid;m[i].va=ml_io_map(0x09400000ul+0x8000ul*n,0x1000);if(!m[i].va)return false;}
+ 	for(int t=0;t<3;t++){int v=obs_rd(m[i].va,addr);if(v>=0){*out=(u8)v;return true;}} return false; }
++/* sweet_gpu.c: the GFX rail (PM8005 S1, ppid 0x514). One-byte write through the peripheral's own channel (Linux
++ * pmic_arb EXT_WRITEL: WDATA0 +0x10, CMD +0, STATUS +8), only when EE 0 (apps) owns it; no other ppid is accepted. */
++bool sweet_pmic_read(unsigned short ppid,u8 addr,u8*out);
++bool
++sweet_pmic_read(unsigned short ppid,u8 addr,u8*out){return joan_pmic_read(ppid,addr,out);}
++bool sweet_pmic_write(unsigned short ppid,u8 addr,u8 val);
++bool
++sweet_pmic_write(unsigned short ppid,u8 addr,u8 val){
++	static u64 ch; int n,ok=0;
++	if(ppid!=0x514)return false;
++	if(!ch){u64 core=ml_io_map(0x0800f000,0x1000),cnfg=ml_io_map(0x0800a000,0x3000); if(!core||!cnfg)return false;
++		for(n=0;n<512;n++)if((*(volatile u32*)(core+0x800+4*n)>>8&0xfff)==ppid&&(*(volatile u32*)(cnfg+0x700+4*n)&7)==0)break;
++		if(n==512){printf("JOAN PMIC: no channel for ppid %#x\n",ppid);return false;} ch=ml_io_map(0x08400000ul+0x8000ul*n,0x1000); if(!ch)return false;}
++	*(volatile u32*)(ch+0x10)=val; __asm__ volatile("dsb sy"); *(volatile u32*)ch=(u32)addr<<4; __asm__ volatile("dsb sy");
++	for(int i=0;i<1000;i++){u32 s=*(volatile u32*)(ch+8);if(s&1){ok=!(s&0xe);break;}udelay(1);}
++	if(!ok)printf("JOAN PMIC: write ppid %#x addr %#x = %#x failed\n",ppid,addr,val);
++	return ok; }
+ int joan_display_off;
+ static void T(void*c,int f,int d,int x,int y){
+ 	/* panel 1440x2880 -> 1125x2436 image scaled to the whole panel (blit.c); sweet_hid_touch adds (22,18) itself */
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+new file mode 100644
+index 0000000..42d6690
+--- /dev/null
++++ b/bsd/dev/sweet_gpu.c
+@@ -0,0 +1,2861 @@
++/*
++ * Adreno 530 power-up probe for the Pixel 1 (MSM8996), boot-arg sweetgpu=1.
++ * Step 1 of GPU acceleration: get the GPU powered and clocked and read its
++ * registers. Sequence after mainline Linux (mmcc-msm8996.c, gdsc.c,
++ * msm8996.dtsi gpu@b00000; sources in research/adreno/):
++ *   GFX rail   PMI8994 S2 (SID 3, ppid 0x317; S3 is its second phase),
++ *              apps-owned qpnp-regulator. Only touched if it is off: set to
++ *              745 mV (CPR ceiling of the 315 MHz corner) and enabled.
++ *   MMSS CC    0x8c0000: GPU_GDSC 0x4034 (CX), gpu_ahb_clk 0x403c, GPU_GX_GDSC
++ *              0x4024 (IO clamp 0x4300), gfx3d RCG 0x4000 = GPLL0/3 = 200 MHz,
++ *              gpu_gx_gfx3d_clk 0x4028, rbbmtimer RCG 0x4090 (XO) +
++ *              branch 0x40b0
++ *   GCC        0x300000: gcc_mmss_bimc_gfx_clk 0x9010, gcc_bimc_gfx_clk 0x46018
++ *   GPU        0xb00000 (dword offsets from a5xx.xml): VBIF_VERSION 0x3000,
++ *              RBBM_STATUS 0x4f5, RBBM_ALWAYSON_COUNTER_LO 0x4d2
++ * Runs 40 s after start with 11 s pauses between stages, so the UFS log
++ * ring (flushed every 10 s) holds the last good step if a stage hangs.
++ *
++ * sweetgpu=2 adds step 2, the command processor (mainline a5xx_hw_init /
++ * a5xx_me_init): GPU SMMU 0xb40000 identity-mapped (smmu_identity), CP
++ * microcode from the payload (mkpayload --blob GPU-PM4 / GPU-PFP = the
++ * vendor a530_pm4.fw / a530_pfp.fw without their 4-byte header; not in git),
++ * a 16 KB ring, CP_ME_INIT + CP_MEM_WRITE of 0xc0ffee01 to a scratch page
++ * (works, 0124a). The GPU stays in secure mode (TRUST_CNTL 1): writing
++ * RBBM_SECVID_TRUST_CNTL = 0 (mainline's no-zap-shader path) reset the
++ * phone; leaving it needs the zap shader loaded through TZ.
++ *
++ * sweetgpu=3 adds step 3, the 2D blitter (Mesa fd5_blitter.c emit_setup /
++ * emit_blit): after the CP test, three blits between kernel pages, checked
++ * by the CPU: RGBA8 64x64 copy, RGBA8 -> RGB888 (the panel format, alpha
++ * dropped) and a BLIT_OP_SCALE 32x32 -> 46x46 (1.44x, the AppleCLCD
++ * present() scale) into RGB888.
++ * The GPU starts in secure mode, where the RB writes nothing to normal
++ * memory (0128a: blits complete, destinations stay zero) and
++ * CP_SET_SECURE_MODE 0 hangs the CP without a zap shader (0129a). So, as
++ * mainline adreno_zap_shader_load: TZ PAS id 13 loads the vendor a530_zap
++ * (mkpayload --blob GPU-ZAP-MDT = a530_zap.mdt, GPU-ZAP-SEG = a530_zap.b02;
++ * not in git) into the gpu_mem carveout 0x90f00000 (1 MB, outside iOS
++ * DRAM), then the ring leaves secure mode.
++ *
++ * sweetgpu=4 adds step 4.1, the first shader: a compute kernel (ir3 assembly
++ * in tools/gpu-shaders/, assembled by tools/ir3asm into sweet_gpu_shaders.h)
++ * dispatched like Mesa's computerator a5xx backend (a5xx_emit_grid): 16
++ * workgroups of 64 write out[i] = i ^ 0x5a5a0000 into an SSBO, checked by
++ * the CPU. Then blend.asm: premultiplied BGRA8 source-over (CA's
++ * vAlpha_Blend_Premultiplied_BGRA_8888) on 1024 pixels, compared with the
++ * same arithmetic on the CPU.
++ *
++ * sweetgpu=5 adds a full-frame benchmark (1024x1024 BGRA = 4 MB per buffer):
++ * CPU cache clean+invalidate of the buffers, GPU blend submit-to-fence, and
++ * the same blend on one CPU core, to size the CPU<->GPU handoff cost.
++ * 0134a: cache maintenance 0.29 ms for 8 MB, GPU 8.3 ms, CPU 4.6 ms. Now
++ * per configuration: blend.asm at 200 MHz, blend4.asm (4 pixels and 128-bit
++ * accesses per invocation) at 200 MHz and at 300 MHz (GPLL0 / 2, inside the
++ * 745 mV corner).
++ * 0135a: blend4 @300 MHz 1.7-1.9 ms = ~2.5x one CPU core.
++ *
++ * sweetgpu=6 adds the textured-quad kernel (sample.asm: affine transform,
++ * bilinear sample through the texture unit, opacity, source-over), checked
++ * against integer CPU references: an identity placement and a 2x upscale at
++ * opacity 0.5.
++ *
++ * GPU address space (for buffers that are not physically contiguous, like
++ * IOSurfaces and user memory): context bank 0's L1 entries 8-15 point to L2
++ * tables, so GPU VA 8-16 GB is mapped with 4 KB pages, handed out in 2 MB
++ * chunks (sweet_gpu_vm_map / sweet_gpu_vm_unmap; the identity map below
++ * 8 GB stays for the kernel's own buffers). sweetgpu=7 brings the GPU up
++ * (CP, zap shader, non-secure) and runs the textured-quad checks on
++ * non-contiguous kernel memory through GPU VAs.
++ *
++ * sweetgpu=8 is service mode: bring-up, then the kernel API in sweet_gpu.h
++ * (sweet_gpu_quad: one bounds-checked, cache-maintained, synchronous
++ * textured quad between GPU-VA-mapped images) for the SweetGPU user client,
++ * checked once through that API.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* LG V30: the same Adreno 540, power and clocks as the Pixel 2 XL (ios-taimen); only addresses differ */
++#define ARM64_BOARD_CONFIG_TAIMEN 1
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/locks.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++
++/* A compute kernel as tools/ir3asm describes it (sweet_gpu_shaders.h). */
++struct sweet_kernel {
++	const uint32_t *bin;
++	uint32_t size;
++	uint32_t instrlen, constlen;    /* 16-instruction units, vec4 */
++	int max_reg, max_half_reg, double_threadsize;
++	uint32_t branchstack;
++	uint32_t local[3];
++	uint32_t localid_regid, wgid_regid, num_bufs;
++};
++#include "sweet_gpu_shaders.h"
++#include "sweet_gpu.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++extern bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
++extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
++extern vm_map_address_t phystokv(uint64_t pa);
++extern boolean_t pmap_valid_page(ppnum_t pn);
++void sweet_gpu_init(void);
++
++#define MMCC_PA         0x008c0000u
++#define GCC_PA          0x00300000u
++#define MEMACC_PA       0x007af000u     /* gfx_mem_acc corner at +0x004 */
++#define GFX_S2          0x317u
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++#define ZAP_PA          0x95f00000u     /* V30 pil_ipa_gpu_region: 1 MB, outside XNU's RAM */
++#define ZAP_META_PA     0x9ef00000u     /* splash region past SCAN0's end: below 4 GB, unused */
++#else
++#define ZAP_PA          0x90f00000u     /* msm8996.dtsi gpu_mem, 1 MB */
++#endif
++#define ZAP_SIZE        0x00100000u
++#define GPU_PAS_ID      13
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++/*
++ * Taimen (Adreno 540, docs/taimen-gpu-plan.md; 0230): the GPU, its SMMU (SMMUv2, CB0 at +0x8000
++ * as on the Pixel 1) and the GPU clock controller. Power-up is taimen_power_up() below. Level 3
++ * (zap shader, secure-mode exit, 2D blits) has its taimen addresses since 0232, the GPU clock
++ * since 0234, and levels 4-8 (compute, service) their A540 values and 4K fixes since 0235.
++ */
++#define GPU_PA          0x05000000u
++#define SMMU_PA         0x05040000u
++#define GPUCC_PA        0x05065000u
++#define TAIMEN_GPU_MAX_LEVEL 8
++#else
++#define GPU_PA          0x00b00000u
++#define SMMU_PA         0x00b40000u
++#endif
++
++/* a5xx.xml dword offsets */
++#define R_CP_RB_BASE            0x0800
++#define R_CP_RB_CNTL            0x0802
++#define R_CP_RB_RPTR            0x0806
++#define R_CP_RB_WPTR            0x0807
++#define R_CP_ROQ_THRESHOLDS_1   0x081f
++#define R_CP_ROQ_THRESHOLDS_2   0x0820
++#define R_CP_MEQ_THRESHOLDS     0x0825
++#define R_CP_MERCIU_SIZE        0x0826
++#define R_CP_PFP_ME_CNTL        0x0832
++#define R_CP_CHICKEN_DBG        0x0833
++#define R_CP_PFP_INSTR_BASE     0x0835
++#define R_CP_ME_INSTR_BASE      0x0838
++#define R_CP_INTERRUPT_STATUS   0x0b18
++#define R_CP_HW_FAULT           0x0b1a
++#define R_RBBM_AHB_CNTL0        0x0093
++#define R_RBBM_AHB_CNTL1        0x0094
++#define R_RBBM_AHB_CNTL2        0x0095
++#define R_RBBM_INT_0_STATUS     0x04e1
++#define R_RBBM_STATUS           0x04f5
++#define R_RBBM_SW_RESET_CMD     0x0043  /* a5xx (0x37 is a6xx) */
++#define R_VBIF_RR_QOS_ARB       0x3049
++#define R_SECVID_TRUST_CNTL     0xf400
++#define R_SECVID_TSB_BASE       0xf800
++#define R_SECVID_TSB_SIZE       0xf802
++#define R_SECVID_TSB_CNTL       0xf803
++#define R_SECVID_TSB_ADDR_MODE  0xf810
++#define R_RBBM_PERFCTR_GPU_BUSY_MASKED 0x046f
++#define R_RB_MODE_CNTL          0x0cc6
++#define R_PC_DBG_ECO_CNTL       0x0d00
++#define R_VPC_DBG_ECO_CNTL      0x0e60
++#define R_UCHE_MODE_CNTL        0x0e81
++#define R_UCHE_WRITE_THRU_BASE  0x0e87
++#define R_UCHE_TRAP_BASE        0x0e89
++#define R_UCHE_GMEM_RANGE_MIN   0x0e8b
++#define R_UCHE_GMEM_RANGE_MAX   0x0e8d
++#define R_UCHE_CACHE_INVALIDATE_MIN 0x0e91
++#define R_UCHE_CACHE_WAYS       0x0e96
++#define R_SP_MODE_CNTL          0x0ec2
++#define R_HLSQ_MODE_CNTL        0x0e06
++#define R_TPL1_MODE_CNTL        0x0f02
++#define R_RB_2D_BLIT_CNTL       0x2100
++#define R_RB_2D_SRC_INFO        0x2107
++#define R_RB_2D_DST_INFO        0x2110
++#define R_GRAS_2D_BLIT_CNTL     0x2180
++#define R_GRAS_2D_SRC_INFO      0x2181
++#define R_GRAS_2D_DST_INFO      0x2182
++#define R_UNKNOWN_2184          0x2184
++#define R_GRAS_CL_CNTL          0xe000
++#define R_RB_CNTL               0xe140
++#define R_RB_RENDER_CNTL        0xe141
++#define R_GPMU_SP_POWER_CNTL    0xa881
++#define R_GPMU_RBCCU_POWER_CNTL 0xa887
++#define R_GPMU_SP_PWR_CLK_STATUS 0xa88b
++#define R_GPMU_RBCCU_PWR_CLK_STATUS 0xa88d
++/* compute (computerator a5xx.cc) */
++#define R_RB_DBG_ECO_CNTL       0x0cc4
++#define R_PC_MODE_CNTL          0x0d02
++#define R_HLSQ_TIMEOUT_THRESHOLD_0 0x0e00
++#define R_VPC_MODE_CNTL         0x0e62
++#define R_SP_DBG_ECO_CNTL       0x0ec0
++#define R_SP_SP_CNTL            0xe580
++#define R_SP_CS_CONFIG          0xe589
++#define R_SP_CS_CTRL_REG0       0xe5f0
++#define R_SP_CS_OBJ_START       0xe5f3
++#define R_TPL1_CS_TEX_COUNT     0xe751
++#define R_HLSQ_CONTROL_0_REG    0xe784
++#define R_HLSQ_UPDATE_CNTL      0xe78a
++#define R_HLSQ_CS_CONFIG        0xe790
++#define R_HLSQ_CS_CNTL          0xe796
++#define R_HLSQ_CS_NDRANGE_0     0xe7b0
++#define R_HLSQ_CS_CNTL_0        0xe7b7
++#define R_HLSQ_CS_KERNEL_GROUP_X 0xe7b9
++#define R_HLSQ_CS_CONSTLEN      0xe7dc
++/* a5xx_color_fmt */
++#define RB5_R8G8B8A8_UNORM      0x30
++#define RB5_R8G8B8_UNORM        0x31
++/* adreno_pm4.xml opcodes */
++#define CP_NOP                  0x10
++#define CP_MEM_WRITE            0x3d
++#define CP_ME_INIT              0x48
++#define CP_SET_SECURE_MODE      0x66
++#define CP_WAIT_FOR_IDLE        0x26
++#define CP_WAIT_REG_MEM         0x3c
++#define CP_BLIT                 0x2c
++#define CP_EVENT_WRITE          0x46
++#define CP_SET_RENDER_MODE      0x6c
++#define CP_LOAD_STATE4          0x30
++#define CP_EXEC_CS              0x33
++#define BYPASS                  1
++#define SB4_CS_SHADER           0xd
++#define SB4_CS_SSBO             0xf
++#define SB4_CS_TEX              0x5
++#define R_TPL1_VS_TEX_COUNT     0xe700
++#define R_TPL1_FS_TEX_COUNT     0xe750
++#define BLIT2D                  5
++#define BLIT2DSCALE             7
++#define END2D                   8
++#define BLIT_OP_COPY            1
++#define BLIT_OP_SCALE           3
++#define CACHE_FLUSH_TS          0x04
++#define PC_CCU_FLUSH_COLOR_TS   0x1d
++
++static int gpu_chan;
++static vm_offset_t mmcc;        /* MMSS clock controller, for the gfx3d clock */
++
++static void
++gpu_sleep(unsigned secs)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(secs, NSEC_PER_SEC, &deadline);
++	(void)assert_wait_deadline(&gpu_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static int g_level;     /* the sweetgpu boot-arg */
++
++/*
++ * Pauses between bring-up stages (11 s: a hang or panic shows which stage
++ * it was). Service mode (sweetgpu=8) skips them: backboardd waits for it.
++ */
++static void
++gpu_wait(unsigned secs)
++{
++	if (g_level >= 8 && secs > 2) {
++		return;
++	}
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	/* 2 s: pstore keeps the last lines before a hang, and 11 s pauses cost about a minute per test (0231) */
++	secs = secs > 2 ? 2 : secs;
++#endif
++	gpu_sleep(secs);
++}
++
++static uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb sy" ::: "memory");
++	return v;
++}
++
++/*
++ * The value always goes through a real register ("r", never wzr): firmware
++ * traps and emulates some SMMU writes (S2CR), and a trapped `str wzr`
++ * stalled the CPU (0121a-0123a).
++ */
++static void
++wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb sy\n\tstr %w0, [%1]\n\tdsb sy" : : "r"(v), "r"(base + off) : "memory");
++}
++
++/* Poll until (reg & mask) == want, up to ms milliseconds. */
++static bool
++poll(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned ms)
++{
++	for (unsigned i = 0; i < ms * 10; i++) {
++		if ((rd(base, off) & mask) == want) {
++			return true;
++		}
++		delay(100);
++	}
++	return false;
++}
++
++/* gcc / gcc46: the GCC pages at 0x309000 and 0x346000. */
++static void __attribute__((unused))     /* the MSM8996 power-up only */
++dump(vm_offset_t mm, vm_offset_t gcc, vm_offset_t gcc46, const char *when)
++{
++	printf("SWEET GPU: %s mmcc gpu_gdsc %08x gx_gdsc %08x clamp %08x ahb %08x gfx3d_br %08x "
++	    "gfx3d_rcg %08x/%08x rbbm_rcg %08x/%08x rbbm_br %08x gcc mmss_bimc_gfx %08x bimc_gfx %08x\n",
++	    when, rd(mm, 0x4034), rd(mm, 0x4024), rd(mm, 0x4300), rd(mm, 0x403c), rd(mm, 0x4028),
++	    rd(mm, 0x4000), rd(mm, 0x4004), rd(mm, 0x4090), rd(mm, 0x4094), rd(mm, 0x40b0),
++	    rd(gcc, 0x10), rd(gcc46, 0x18));
++}
++
++/* Branch enable + wait for CLK_OFF (bit 31) to clear. */
++static bool __attribute__((unused))
++branch_on(vm_offset_t base, uint32_t off)
++{
++	wr(base, off, rd(base, off) | 1u);
++	return poll(base, off, 1u << 31, 0, 10);
++}
++
++/* GDSC on: clear SW_COLLAPSE, wait for PWR_ON (bit 31). */
++static bool __attribute__((unused))
++gdsc_on(vm_offset_t mm, uint32_t gdscr)
++{
++	wr(mm, gdscr, rd(mm, gdscr) & ~1u);
++	return poll(mm, gdscr, 1u << 31, 1u << 31, 10);
++}
++
++static uint32_t
++parity(uint32_t v)
++{
++	return (0x9669u >> (0xfu & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^
++	       (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1u;
++}
++
++/* msm_ringbuffer OUT_PKT7 header */
++static uint32_t
++pkt7(uint32_t op, uint32_t cnt)
++{
++	return (7u << 28) | cnt | (parity(cnt) << 15) | ((op & 0x7fu) << 16) | (parity(op) << 23);
++}
++
++static uint32_t
++pkt4(uint32_t reg, uint32_t cnt)
++{
++	return (4u << 28) | cnt | (parity(cnt) << 7) | ((reg & 0x3ffffu) << 8) | (parity(reg) << 27);
++}
++
++/* The ring: 16 KB (4096 dwords; one page on 16K, four on 4K), wraps; rb_n is the next slot. */
++#define RB_DWORDS       4096u
++static uint32_t *rb, rb_n;
++static uint64_t rb_pa;
++
++static void
++emit(uint32_t v)
++{
++	rb[rb_n] = v;
++	rb_n = (rb_n + 1) & (RB_DWORDS - 1);
++}
++
++static void
++gw(vm_offset_t gpu, uint32_t reg, uint32_t v)
++{
++	wr(gpu, reg * 4, v);
++}
++
++static uint32_t
++gr(vm_offset_t gpu, uint32_t reg)
++{
++	return rd(gpu, reg * 4);
++}
++
++static void
++gw64(vm_offset_t gpu, uint32_t reg, uint64_t v)
++{
++	gw(gpu, reg, (uint32_t)v);
++	gw(gpu, reg + 1, (uint32_t)(v >> 32));
++}
++
++/* Physically contiguous, zeroed kernel memory; returns its PA (0 on failure). */
++static uint64_t
++gpu_alloc(vm_offset_t *va, vm_size_t size)
++{
++	if (kmem_alloc_contig(kernel_map, va, size, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return 0;
++	}
++	return ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)*va));
++}
++
++/* One 16 KB page. */
++static uint64_t
++gpu_page(vm_offset_t *va)
++{
++	return gpu_alloc(va, PAGE_SIZE);
++}
++
++static bool
++blob(const char *name, uint64_t *pa, uint32_t *len)
++{
++	DTEntry node;
++	uint64_t const *v;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, name, (void const **)&v, &size) != kSuccess || size != 16) {
++		return false;
++	}
++	*pa = v[0];
++	*len = (uint32_t)v[1];
++	return true;
++}
++
++static void
++cp_state(vm_offset_t gpu, const char *when)
++{
++	printf("SWEET GPU: %s RBBM_STATUS %08x RPTR %u WPTR %u CP_HW_FAULT %08x CP_INT %08x RBBM_INT %08x TRUST %08x\n",
++	    when, gr(gpu, R_RBBM_STATUS), gr(gpu, R_CP_RB_RPTR), gr(gpu, R_CP_RB_WPTR),
++	    gr(gpu, R_CP_HW_FAULT), gr(gpu, R_CP_INTERRUPT_STATUS), gr(gpu, R_RBBM_INT_0_STATUS),
++	    gr(gpu, R_SECVID_TRUST_CNTL));
++}
++
++/*
++ * GPU SMMU (ARM SMMUv2, 2 context banks, 4 KB pages, CBs from 0x8000):
++ * firmware ignores sCR0.CLIENTPD (bypass) and the stream starts as FAULT
++ * (0120a: S2CR0 0x000200ff, the first CP fetch reset the phone). Like
++ * mainline (which translates through a context bank on MSM8996), but with
++ * an identity map: context bank 0, stage 1 AArch64, 4 KB granule, 36-bit
++ * VA = PA, 1 GB blocks for 0x80000000-0x1ffffffff (DRAM), normal
++ * non-cacheable; SMR0 = stream 0 only, as the Pixel kernel (stream 2 is
++ * TZ's gfx3d_secure: an SMR matching every stream stalled the CPU on the
++ * S2CR write in 0122a, the firmware traps it). Returns false (and the GPU
++ * must not touch memory) unless every write reads back.
++ */
++/* Traced SMMU write: 0121a stalled a CPU on one of them. */
++#define SWR(base, off, val) do { \
++	printf("SWEET GPU: smmu wr %s+0x%x = %08x\n", #base, (unsigned)(off), (unsigned)(val)); \
++	wr(base, off, val); \
++} while (0)
++
++static uint64_t *g_l1, g_l1_pa;  /* context bank 0 L1 table (64 x 1 GB) */
++
++static bool
++smmu_identity(vm_offset_t smmu, unsigned si)
++{
++	vm_offset_t pt_va;
++	uint64_t pt = gpu_page(&pt_va);
++	if (pt == 0) {
++		printf("SWEET GPU: no page-table page\n");
++		return false;
++	}
++	printf("SWEET GPU: page table at %llx\n", pt);
++	uint64_t *l1 = (uint64_t *)pt_va;
++	g_l1 = l1;
++	g_l1_pa = pt;
++	for (uint64_t gb = 2; gb < 8; gb++) {
++		/* block | AttrIndx 0 | AP[1] (EL0 too) | SH outer | AF */
++		l1[gb] = (gb << 30) | 1u | (1u << 6) | (2u << 8) | (1u << 10);
++	}
++	flush_dcache64((addr64_t)pt, PAGE_SIZE, TRUE);
++	vm_offset_t gr1 = smmu + 0x1000, cb = smmu + 0x8000;
++	SWR(cb, 0x0, 0);                         /* SCTLR off while configuring */
++	SWR(gr1, 0x0, 1u << 16);                 /* CBAR0: S1 translate, S2 bypass */
++	SWR(gr1, 0x800, 1u);                     /* CBA2R0: VA64 */
++	SWR(cb, 0x10, (7u << 15) | 1u);          /* TCR2: SEP upstream, PASIZE 36 bit */
++	SWR(cb, 0x30, 28u | (1u << 23));         /* TCR: T0SZ 28, TG0 4K, walks NC, EPD1 */
++	SWR(cb, 0x38, 0x44u);                    /* MAIR0: attr0 normal non-cacheable */
++	SWR(cb, 0x20, (uint32_t)pt);             /* TTBR0, ASID 0 */
++	SWR(cb, 0x24, (uint32_t)(pt >> 32));
++	SWR(cb, 0x58, 0xffffffffu);              /* FSR: clear */
++	/*
++	 * AFE TRE M, no CFRE: a faulting access is terminated without an abort
++	 * to the GPU (reads 0, writes dropped). Texture/vertex fetch reads a
++	 * little past buffer ends; with CFRE that hung the GPU (0154a/c).
++	 * Faults are still recorded in FSR/FAR: sweet_gpu_submit logs them.
++	 */
++	SWR(cb, 0x0, (1u << 2) | (1u << 1) | 1u);
++	SWR(smmu, 0x800 + 4 * si, 1u << 31);    /* SMRsi: stream 0 (gfx3d_user), mask 0 */
++	SWR(smmu, 0xc00 + 4 * si, 0);            /* S2CRsi: translate, context bank 0 */
++	SWR(smmu, 0x68, 0);                      /* TLBIALLNSNH */
++	SWR(smmu, 0x70, 0);                      /* sTLBGSYNC */
++	bool synced = poll(smmu, 0x74, 1u, 0, 10);
++	uint32_t smr = rd(smmu, 0x800 + 4 * si), s2cr = rd(smmu, 0xc00 + 4 * si), cbar = rd(gr1, 0x0);
++	uint32_t sctlr = rd(cb, 0x0), tcr = rd(cb, 0x30), ttbr = rd(cb, 0x20);
++	bool ok = synced && smr == (1u << 31) && (s2cr & 0x300ff) == 0 &&
++	    (cbar & (3u << 16)) == (1u << 16) && (sctlr & 0x27) == 0x07 && tcr == (28u | (1u << 23)) &&
++	    ttbr == (uint32_t)pt;
++	printf("SWEET GPU: SMMU identity %s: pt %llx SMR%u %08x S2CR%u %08x CBAR0 %08x SCTLR %08x TCR %08x TTBR0 %08x tlbsync %d\n",
++	    ok ? "ok" : "REJECTED", pt, si, smr, si, s2cr, cbar, sctlr, tcr, ttbr, synced);
++	return ok;
++}
++
++static void
++smmu_faults(vm_offset_t smmu, const char *when)
++{
++	vm_offset_t cb = smmu + 0x8000;
++	printf("SWEET GPU: %s SMMU sGFSR %08x CB0 FSR %08x FAR %08x%08x FSYNR0 %08x\n", when,
++	    rd(smmu, 0x48), rd(cb, 0x58), rd(cb, 0x64), rd(cb, 0x60), rd(cb, 0x68));
++}
++
++/* Submit everything emitted so far; true once the CP has read it all. */
++static bool
++kick(vm_offset_t gpu)
++{
++	flush_dcache64((addr64_t)rb_pa, RB_DWORDS * 4, TRUE);
++	gw(gpu, R_CP_RB_WPTR, rb_n);
++	/* spin: delay(1000) here put a 1 ms floor under every quad (0141a) */
++	uint64_t deadline;
++	clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
++	while (gr(gpu, R_CP_RB_RPTR) != rb_n) {
++		if (mach_absolute_time() > deadline) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* Mesa fd5_blitter.c: one 2D blit, then flush the CCU/UCHE and write fence. */
++static void
++emit_blit(uint32_t op, uint32_t sfmt, uint64_t src, uint32_t spitch, uint32_t sw, uint32_t sh,
++    uint32_t dfmt, uint64_t dst, uint32_t dpitch, uint32_t dw, uint32_t dh, uint64_t fence, uint32_t seq)
++{
++	emit(pkt4(R_UCHE_CACHE_INVALIDATE_MIN, 5));
++	emit(0); emit(0); emit(0); emit(0);
++	emit(0x12);                             /* UCHE_CACHE_INVALIDATE */
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	/* emit_setup */
++	emit(pkt4(R_RB_RENDER_CNTL, 1)); emit(0x8);
++	emit(pkt4(R_RB_2D_BLIT_CNTL, 1)); emit(0x86000000);
++	emit(pkt4(R_GRAS_2D_BLIT_CNTL, 1)); emit(0x86000000);
++	emit(pkt4(R_UNKNOWN_2184, 1)); emit(0x9);
++	emit(pkt4(R_RB_CNTL, 1)); emit(1u << 17);       /* BYPASS */
++	emit(pkt4(R_RB_MODE_CNTL, 1)); emit(0x4);
++	emit(pkt4(R_SP_MODE_CNTL, 1)); emit(0xc);
++	emit(pkt4(R_TPL1_MODE_CNTL, 1)); emit(0x344);
++	emit(pkt4(R_HLSQ_MODE_CNTL, 1)); emit(0x2);
++	emit(pkt4(R_GRAS_CL_CNTL, 1)); emit(0x181);
++	/* emit_blit; linear, swap WZYX, size = pitch | array pitch, in 64-byte units */
++	emit(pkt7(CP_SET_RENDER_MODE, 1)); emit(op == BLIT_OP_SCALE ? BLIT2DSCALE : BLIT2D);
++	emit(pkt4(R_RB_2D_SRC_INFO, 9));
++	emit(sfmt);
++	emit((uint32_t)src); emit((uint32_t)(src >> 32));
++	emit((spitch >> 6) | (((spitch * sh) >> 6) << 16));
++	emit(0); emit(0); emit(0); emit(0); emit(0);
++	emit(pkt4(R_GRAS_2D_SRC_INFO, 1)); emit(sfmt);
++	emit(pkt4(R_RB_2D_DST_INFO, 9));
++	emit(dfmt);
++	emit((uint32_t)dst); emit((uint32_t)(dst >> 32));
++	emit((dpitch >> 6) | (((dpitch * dh) >> 6) << 16));
++	emit(0); emit(0); emit(0); emit(0); emit(0);
++	emit(pkt4(R_GRAS_2D_DST_INFO, 1)); emit(dfmt);
++	emit(pkt7(CP_BLIT, 5));
++	emit(op);
++	emit(0);                                /* SRC_X1/Y1 */
++	emit((sw - 1) | ((sh - 1) << 16));      /* SRC_X2/Y2 */
++	emit(0);                                /* DST_X1/Y1 */
++	emit((dw - 1) | ((dh - 1) << 16));      /* DST_X2/Y2 */
++	emit(pkt7(CP_SET_RENDER_MODE, 1)); emit(END2D);
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	emit(pkt7(CP_EVENT_WRITE, 4)); emit(PC_CCU_FLUSH_COLOR_TS);
++	emit((uint32_t)fence); emit((uint32_t)(fence >> 32)); emit(0);
++	emit(pkt7(CP_EVENT_WRITE, 4)); emit(CACHE_FLUSH_TS);
++	emit((uint32_t)fence); emit((uint32_t)(fence >> 32)); emit(seq);
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++}
++
++/*
++ * Qualcomm SCM call, ARM SMCCC (qcom_scm-smc.c): standard call, SMC64, SIP
++ * owner, fn (svc << 8) | cmd, x1 = arginfo, x2-x5 = args. TZ may return
++ * INTERRUPTED (1: call again with x0 = 1, x6 as returned) or
++ * EBUSY (-12: retry later). Returns x0 (0 = ok); *r1 = x1.
++ */
++static int64_t
++scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
++{
++	uint64_t fn = (1ull << 30) | (2ull << 24) | ((uint64_t)svc << 8) | cmd;
++	for (int busy = 0;; busy++) {
++		uint64_t a0 = fn, a6 = 0;
++		register uint64_t x0 __asm__("x0"), x1 __asm__("x1"), x2 __asm__("x2"), x3 __asm__("x3");
++		register uint64_t x4 __asm__("x4"), x5 __asm__("x5"), x6 __asm__("x6"), x7 __asm__("x7");
++		do {
++			x0 = a0; x1 = arginfo; x2 = a; x3 = b; x4 = c; x5 = 0; x6 = a6; x7 = 0;
++			__asm__ volatile("smc #0"
++			    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++			    :
++			    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++			a0 = 1;
++			a6 = x6;
++		} while (x0 == 1);
++		if ((int64_t)x0 != -12 || busy >= 20) {
++			if (r1) {
++				*r1 = x1;
++			}
++			return (int64_t)x0;
++		}
++		delay(30000);
++	}
++}
++
++/* ELF32 program header */
++struct zap_phdr {
++	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
++};
++
++/*
++ * mainline qcom_mdt_load + qcom_scm_pas_auth_and_reset for the split
++ * a530_zap: metadata = the .mdt (ELF header + phdrs + hash segment), one
++ * relocatable loadable segment (the .b02) placed at the carveout start.
++ */
++static bool
++zap_load(void)
++{
++	uint64_t mdt, seg;
++	uint32_t mdt_len, seg_len;
++	if (!blob("GPU-ZAP-MDT", &mdt, &mdt_len) || !blob("GPU-ZAP-SEG", &seg, &seg_len)) {
++		printf("SWEET GPU: no GPU-ZAP-MDT/GPU-ZAP-SEG in the payload\n");
++		return false;
++	}
++	vm_offset_t meta_va;
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	/*
++	 * a540_zap.mdt is 6684 bytes: more than one 4K page. Like mainline (32-bit DMA mask) it goes
++	 * contiguous below 4 GB, in the free tail of the splash region; that mapping is device
++	 * memory, so it is written word by word (0232).
++	 */
++	uint64_t meta = ZAP_META_PA;
++	meta_va = mdt_len >= 0x34 && mdt_len <= 0x10000 && !(mdt_len & 3) ? ml_io_map(meta, round_page(mdt_len)) : 0;
++	if (meta_va == 0) {
++		printf("SWEET GPU: zap metadata %u bytes: unexpected size or map failed\n", mdt_len);
++		return false;
++	}
++	for (uint32_t off = 0; off < mdt_len; off += 4) {
++		wr(meta_va, off, *(const uint32_t *)(phystokv(mdt) + off));
++	}
++	const uint8_t *m = (const uint8_t *)phystokv(mdt);
++#else
++	uint64_t meta = gpu_page(&meta_va);
++	if (meta == 0 || mdt_len > PAGE_SIZE || mdt_len < 0x34) {
++		printf("SWEET GPU: zap metadata %u bytes, no page\n", mdt_len);
++		return false;
++	}
++	memcpy((void *)meta_va, (const void *)phystokv(mdt), mdt_len);
++	const uint8_t *m = (const uint8_t *)meta_va;
++#endif
++	uint32_t phoff = *(const uint32_t *)(m + 0x1c);
++	uint16_t phnum = *(const uint16_t *)(m + 0x2c);
++	uint32_t lo = ~0u, hi = 0, filesz = 0, memsz = 0, nload = 0, reloc = 0;
++	for (uint32_t i = 0; i < phnum && phoff + (i + 1) * 32 <= mdt_len; i++) {
++		const struct zap_phdr *ph = (const struct zap_phdr *)(m + phoff + i * 32);
++		/* PT_LOAD, not the hash segment (type field 2 in flags 26:24), not empty */
++		if (ph->type != 1 || ((ph->flags >> 24) & 7) == 2 || ph->memsz == 0) {
++			continue;
++		}
++		nload++;
++		lo = ph->paddr;
++		hi = (ph->paddr + ph->memsz + 0xfff) & ~0xfffu;
++		filesz = ph->filesz;
++		memsz = ph->memsz;
++		reloc = (ph->flags >> 27) & 1;  /* QCOM_MDT_RELOCATABLE */
++	}
++	if (nload != 1 || filesz != seg_len || memsz > ZAP_SIZE) {
++		printf("SWEET GPU: zap layout unexpected: %u loadable, filesz %u seg %u memsz %u\n",
++		    nload, filesz, seg_len, memsz);
++		return false;
++	}
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	/* a540_zap: paddr 0x5000, memsz 0x1334, relocatable, 1 MB alignment (boot 52 notes) */
++	if (!reloc) {
++		printf("SWEET GPU: zap segment at %x is not relocatable: not supported\n", lo);
++		return false;
++	}
++	/*
++	 * XNU had made no SCM call on taimen before; PSCI over smc works, hvc resets the board. Ask
++	 * TZ first, harmlessly (docs/taimen-gpu-plan.md 3.3): INFO IS_CALL_AVAIL for PAS_INIT_IMAGE
++	 * must answer 0/1. Boot 53: it did, and PAS_IS_SUPPORTED(13) answered 0/0. That one is only
++	 * logged (0233): mainline's zap loader never asks it, and Android loaded this a540_zap
++	 * through PAS id 13 on this phone; the PAS calls below report their own errors.
++	 */
++	uint64_t avail = 0, supported = 0;
++	int64_t ra = scm_call(6, 1, 1, 0x02000201ull, 0, 0, &avail);
++	int64_t rs = scm_call(2, 7, 1, GPU_PAS_ID, 0, 0, &supported);
++	printf("SWEET GPU: scm is_call_avail(pas_init_image) -> %lld/%llx, pas_is_supported(13) -> %lld/%llx\n",
++	    ra, avail, rs, supported);
++	if (ra != 0 || avail != 1) {
++		printf("SWEET GPU: no PAS_INIT_IMAGE through SCM from here, stop\n");
++		return false;
++	}
++#else
++	(void)reloc;
++	flush_dcache64((addr64_t)meta, PAGE_SIZE, TRUE);
++#endif
++	uint64_t r1 = 0;
++	/* PAS_INIT_IMAGE (svc 2 cmd 1): args (pas id VAL, metadata RW) */
++	int64_t r = scm_call(2, 1, 2u | (2u << 6), GPU_PAS_ID, meta, 0, &r1);
++	printf("SWEET GPU: zap init_image (meta %llx, %u bytes) -> %lld/%llx\n", meta, mdt_len, r, r1);
++	if (r != 0 || r1 != 0) {
++		return false;
++	}
++	/* PAS_MEM_SETUP (svc 2 cmd 2): pas id, base, size */
++	r = scm_call(2, 2, 3, GPU_PAS_ID, ZAP_PA, hi - lo, &r1);
++	printf("SWEET GPU: zap mem_setup %x + %x -> %lld/%llx\n", ZAP_PA, hi - lo, r, r1);
++	if (r != 0 || r1 != 0) {
++		return false;
++	}
++	vm_offset_t zap = ml_io_map(ZAP_PA, ZAP_SIZE);
++	if (zap == 0) {
++		return false;
++	}
++	const uint32_t *src = (const uint32_t *)phystokv(seg);
++	for (uint32_t off = 0; off < ((memsz + 3) & ~3u); off += 4) {
++		wr(zap, off, off < seg_len ? src[off / 4] : 0);
++	}
++	/* PAS_AUTH_AND_RESET (svc 2 cmd 5): pas id */
++	r = scm_call(2, 5, 1, GPU_PAS_ID, 0, 0, &r1);
++	printf("SWEET GPU: zap auth_and_reset -> %lld/%llx\n", r, r1);
++	return r == 0 && r1 == 0;
++}
++
++/* Source pixel (x, y) of the RGBA8 test pattern, byte c. */
++static uint8_t
++pat(uint32_t x, uint32_t y, uint32_t c)
++{
++	return (uint8_t)(c == 0 ? x * 4 + 1 : c == 1 ? y * 4 + 2 : c == 2 ? (x + y) * 2 + 3 : 0x80);
++}
++
++/* Step 3: three 2D blits (see the header). */
++static void
++blit_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t scratch)
++{
++	vm_offset_t sva, d1va, d2va, d3va;
++	/* 64 x 64 x 4 = 16 KB each: one page on 16K, four on 4K (taimen-gpu-plan.md 2.7) */
++	const vm_size_t bytes = 64 * 256;
++	uint64_t src = gpu_alloc(&sva, bytes), d1 = gpu_alloc(&d1va, bytes), d2 = gpu_alloc(&d2va, bytes),
++	    d3 = gpu_alloc(&d3va, bytes);
++	if (src == 0 || d1 == 0 || d2 == 0 || d3 == 0) {
++		printf("SWEET GPU: no blit pages\n");
++		return;
++	}
++	uint8_t *s = (uint8_t *)sva, *o1 = (uint8_t *)d1va, *o2 = (uint8_t *)d2va, *o3 = (uint8_t *)d3va;
++	for (uint32_t y = 0; y < 64; y++) {
++		for (uint32_t x = 0; x < 64; x++) {
++			for (uint32_t c = 0; c < 4; c++) {
++				s[y * 256 + x * 4 + c] = pat(x, y, c);
++			}
++		}
++	}
++	flush_dcache64((addr64_t)src, bytes, TRUE);
++	flush_dcache64((addr64_t)d1, bytes, TRUE);
++	flush_dcache64((addr64_t)d2, bytes, TRUE);
++	flush_dcache64((addr64_t)d3, bytes, TRUE);
++	uint64_t fence = scratch + 16;
++	volatile uint32_t *fv = (volatile uint32_t *)(scratch_va + 16);
++	printf("SWEET GPU: blit pages src %llx dst %llx %llx %llx\n", src, d1, d2, d3);
++
++	static const char *const name[3] = {"copy RGBA8 64x64", "RGBA8 -> RGB888 64x64", "scale RGBA8 32x32 -> RGB888 46x46"};
++	for (uint32_t t = 0; t < 3; t++) {
++		gpu_wait(2);
++		wr(smmu + 0x8000, 0x58, 0xffffffffu);   /* CB0 FSR: clear the last blit's fault */
++		if (t == 0) {
++			emit_blit(BLIT_OP_COPY, RB5_R8G8B8A8_UNORM, src, 256, 64, 64,
++			    RB5_R8G8B8A8_UNORM, d1, 256, 64, 64, fence, 0x100 + t);
++		} else if (t == 1) {
++			emit_blit(BLIT_OP_COPY, RB5_R8G8B8A8_UNORM, src, 256, 64, 64,
++			    RB5_R8G8B8_UNORM, d2, 192, 64, 64, fence, 0x100 + t);
++		} else {
++			emit_blit(BLIT_OP_SCALE, RB5_R8G8B8A8_UNORM, src, 256, 32, 32,
++			    RB5_R8G8B8_UNORM, d3, 192, 46, 46, fence, 0x100 + t);
++		}
++		bool read = kick(gpu);
++		delay(5000);
++		flush_dcache64((addr64_t)scratch, 64, TRUE);
++		flush_dcache64((addr64_t)d1, bytes, TRUE);
++		flush_dcache64((addr64_t)d2, bytes, TRUE);
++		flush_dcache64((addr64_t)d3, bytes, TRUE);
++		uint32_t bad = 0, nonzero = 0, first = ~0u;
++		for (uint32_t y = 0; y < 64; y++) {
++			for (uint32_t x = 0; x < 64; x++) {
++				for (uint32_t c = 0; c < 4; c++) {
++					uint32_t got, want;
++					if (t == 0) {
++						got = o1[y * 256 + x * 4 + c];
++						want = pat(x, y, c);
++					} else if (t == 1 && c < 3) {
++						got = o2[y * 192 + x * 3 + c];
++						want = pat(x, y, c);
++					} else if (t == 2 && c < 3 && x < 46 && y < 46) {
++						/* nearest; the GPU may sample at pixel centres, so only count */
++						got = o3[y * 192 + x * 3 + c];
++						want = pat(x * 32 / 46, y * 32 / 46, c);
++					} else {
++						continue;
++					}
++					nonzero += got != 0;
++					if (got != want) {
++						if (bad++ == 0) {
++							first = (y << 16) | (x << 4) | c;
++						}
++					}
++				}
++			}
++		}
++		uint8_t *o = t == 0 ? o1 : t == 1 ? o2 : o3;
++		cp_state(gpu, read ? "blit read:" : "blit NOT read (200 ms):");
++		smmu_faults(smmu, "after blit:");
++		printf("SWEET GPU: blit %s: fence %x (want %x), %u nonzero, %u mismatches (first y %u x %u c %u); "
++		    "dst[0..7] %02x %02x %02x %02x %02x %02x %02x %02x -> %s\n",
++		    name[t], *fv, 0x100 + t, nonzero, bad, first >> 16, (first >> 4) & 0xfff, first & 0xf,
++		    o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7],
++		    bad == 0 ? "GPU 2D BLIT WORKS" : nonzero ? "partly written" : "nothing written");
++		if (!read) {
++			return;
++		}
++	}
++}
++
++/*
++ * GPU VA window 8-16 GB: L1[8..15] -> L2 (512 x 2 MB) -> L3 (512 x 4 KB).
++ * L2/L3 tables are 4 KB, carved from 16 KB pages; L3 tables are allocated
++ * on first use of a 2 MB chunk and kept. Mappings are page (16 KB)
++ * granular, first fit from a rover, each followed by VM_PAD padding pages
++ * that all map one shared scratch page: texture/vertex fetch reads past
++ * buffer ends, and a fault there hung the A530 even with faults
++ * terminated (0154a/c, 0155a), so overruns land in scratch instead.
++ * Mesa makes thousands of small buffers, whole 2 MB chunks ran out at 4096.
++ * g_owner[page] is the mapping index (0 free, VM_GUARD padding).
++ */
++#define GVA_BASE        0x200000000ull
++#define GVA_CHUNKS      4096u                   /* 8 GB / 2 MB */
++#define GVA_PAGES       ((uint32_t)((8ull << 30) / PAGE_SIZE))
++#define VM_MAPS         16384u                  /* index 0 unused */
++#define VM_GUARD        0xffffu
++#define VM_PAD          8u                      /* 128 KB */
++#define PTE_ATTRS       ((1u << 6) | (2u << 8) | (1u << 10))    /* AP[1], SH outer, AF; AttrIndx 0 */
++
++static LCK_GRP_DECLARE(sweet_gpu_grp, "sweet_gpu");
++static LCK_MTX_DECLARE(sweet_gpu_vm_lock, &sweet_gpu_grp);
++static vm_offset_t g_smmu;
++static uint64_t *g_l2[8];
++static uint64_t *g_l3[GVA_CHUNKS];
++struct vm_mapping {
++	uint64_t va;            /* 0: free slot */
++	uint64_t *pa;           /* npages physical page addresses */
++	uint32_t npages;
++	bool ro;
++};
++static struct vm_mapping *g_maps;
++static uint16_t *g_owner;
++static uint32_t g_rover, g_map_rover = 1;
++static uint64_t g_pad_pa[VM_PAD];               /* VM_PAD x the scratch page */
++
++/* A 4 KB table from the current 16 KB pool page; *pa gets its PA. */
++static uint64_t *
++pt4k(uint64_t *pa)
++{
++	static vm_offset_t pool_va;
++	static uint64_t pool_pa;
++	static unsigned pool_left;
++	if (pool_left == 0) {
++		pool_pa = gpu_page(&pool_va);
++		if (pool_pa == 0) {
++			return NULL;
++		}
++		pool_left = PAGE_SIZE / 4096;
++	}
++	unsigned i = PAGE_SIZE / 4096 - pool_left--;
++	*pa = pool_pa + i * 4096;
++	return (uint64_t *)(pool_va + i * 4096);
++}
++
++static void
++smmu_tlb_flush(void)
++{
++	wr(g_smmu, 0x68, 0);    /* TLBIALLNSNH */
++	wr(g_smmu, 0x70, 0);    /* sTLBGSYNC */
++	(void)poll(g_smmu, 0x74, 1u, 0, 10);
++}
++
++static bool
++vm_init(vm_offset_t smmu)
++{
++	g_smmu = smmu;
++	g_maps = kalloc_data(VM_MAPS * sizeof(g_maps[0]), Z_WAITOK | Z_ZERO);
++	g_owner = kalloc_data(GVA_PAGES * sizeof(g_owner[0]), Z_WAITOK | Z_ZERO);
++	vm_offset_t pad_va;
++	uint64_t pad = gpu_page(&pad_va);
++	if (g_maps == NULL || g_owner == NULL || pad == 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < VM_PAD; i++) {
++		g_pad_pa[i] = pad;
++	}
++	for (unsigned gb = 0; gb < 8; gb++) {
++		uint64_t pa;
++		g_l2[gb] = pt4k(&pa);
++		if (g_l2[gb] == NULL) {
++			return false;
++		}
++		g_l1[8 + gb] = pa | 3u;                 /* table */
++	}
++	flush_dcache64((addr64_t)g_l1_pa, 4096, TRUE);
++	smmu_tlb_flush();
++	return true;
++}
++
++/* VM lock held: first page of a free run of n pages (first fit from the rover), or -1. */
++static int64_t
++vm_find(uint32_t n)
++{
++	for (int pass = 0; pass < 2; pass++) {
++		uint32_t start = pass ? 0 : g_rover, end = pass ? g_rover : GVA_PAGES;
++		uint32_t run = 0;
++		for (uint32_t p = start; p < end; p++) {
++			run = g_owner[p] ? 0 : run + 1;
++			if (run == n) {
++				return p + 1 - n;
++			}
++		}
++	}
++	return -1;
++}
++
++/* VM lock held: L3 tables for pages [first, first + n). */
++static bool
++vm_tables(uint32_t first, uint32_t n)
++{
++	uint32_t per = (2u << 20) / PAGE_SIZE;          /* pages per 2 MB chunk */
++	for (uint32_t c = first / per; c <= (first + n - 1) / per; c++) {
++		if (g_l3[c] != NULL) {
++			continue;
++		}
++		uint64_t l3pa;
++		g_l3[c] = pt4k(&l3pa);
++		if (g_l3[c] == NULL) {
++			return false;
++		}
++		bzero(g_l3[c], 4096);
++		flush_dcache64((addr64_t)g_l3[c], 4096, FALSE);
++		uint64_t *l2 = g_l2[c / 512];
++		l2[c % 512] = l3pa | 3u;
++		flush_dcache64((addr64_t)&l2[c % 512], 8, FALSE);
++	}
++	return true;
++}
++
++/* VM lock held: write (pa != NULL) or clear the L3 entries of pages [first, first + n). */
++static void
++vm_ptes(uint32_t first, uint32_t n, const uint64_t *pa, bool readonly)
++{
++	uint32_t sub = PAGE_SIZE / 4096;
++	uint64_t attrs = PTE_ATTRS | (readonly ? 1u << 7 : 0);         /* AP[2]: read-only */
++	uint64_t i0 = (uint64_t)first * sub, i1 = (uint64_t)(first + n) * sub;
++	for (uint64_t i = i0; i < i1; i++) {
++		g_l3[i / 512][i % 512] = pa ? (pa[i / sub - first] + (i % sub) * 4096) | 3u | attrs : 0;
++	}
++	for (uint64_t t = i0 / 512; t <= (i1 - 1) / 512; t++) {
++		flush_dcache64((addr64_t)g_l3[t], 4096, FALSE);
++	}
++}
++
++/*
++ * Map npages kernel pages (16 KB each, physical addresses in pa[]) at a new
++ * GPU VA; returns it, or 0 if out of VA, slots or table memory.
++ */
++uint64_t
++sweet_gpu_vm_map(const uint64_t *pa, uint32_t npages, bool readonly)
++{
++	if (g_maps == NULL || npages == 0 || npages >= GVA_PAGES) {
++		return 0;
++	}
++	uint64_t *pages = kalloc_data(npages * sizeof(uint64_t), Z_WAITOK);
++	if (pages == NULL) {
++		return 0;
++	}
++	memcpy(pages, pa, npages * sizeof(uint64_t));
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	uint32_t m = 0;
++	for (uint32_t k = 0; k < VM_MAPS - 1 && m == 0; k++) {
++		uint32_t i = 1 + (g_map_rover - 1 + k) % (VM_MAPS - 1);
++		m = g_maps[i].va == 0 ? i : 0;
++	}
++	int64_t first = m ? vm_find(npages + VM_PAD) : -1;
++	if (first < 0 || !vm_tables((uint32_t)first, npages + VM_PAD)) {
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		kfree_data(pages, npages * sizeof(uint64_t));
++		return 0;
++	}
++	for (uint32_t p = 0; p < npages; p++) {
++		g_owner[first + p] = (uint16_t)m;
++	}
++	for (uint32_t p = 0; p < VM_PAD; p++) {
++		g_owner[first + npages + p] = VM_GUARD;
++	}
++	g_rover = (uint32_t)first + npages + VM_PAD;
++	g_map_rover = m + 1;
++	uint64_t va = GVA_BASE + (uint64_t)first * PAGE_SIZE;
++	g_maps[m] = (struct vm_mapping){ .va = va, .pa = pages, .npages = npages, .ro = readonly };
++	vm_ptes((uint32_t)first, npages, pages, readonly);
++	vm_ptes((uint32_t)first + npages, VM_PAD, g_pad_pa, false);
++	smmu_tlb_flush();
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	return va;
++}
++
++void
++sweet_gpu_vm_unmap(uint64_t va)
++{
++	if (g_maps == NULL || va < GVA_BASE || va - GVA_BASE >= (uint64_t)GVA_PAGES * PAGE_SIZE || (va & PAGE_MASK)) {
++		return;
++	}
++	uint32_t first = (uint32_t)((va - GVA_BASE) / PAGE_SIZE);
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	uint32_t m = g_owner[first];
++	if (m == 0 || m == VM_GUARD || g_maps[m].va != va) {
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		return;
++	}
++	uint32_t n = g_maps[m].npages;
++	uint64_t *pages = g_maps[m].pa;
++	vm_ptes(first, n + VM_PAD, NULL, false);
++	smmu_tlb_flush();
++	for (uint32_t p = 0; p < n + VM_PAD; p++) {
++		g_owner[first + p] = 0;
++	}
++	g_maps[m] = (struct vm_mapping){ 0 };
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	kfree_data(pages, n * sizeof(uint64_t));
++}
++
++/* VM lock held: the index of the one mapping holding [va, va + len), or -1. */
++static int
++vm_range(uint64_t va, uint64_t len)
++{
++	if (g_maps == NULL || len == 0 || va < GVA_BASE || va - GVA_BASE >= (uint64_t)GVA_PAGES * PAGE_SIZE) {
++		return -1;
++	}
++	uint32_t m = g_owner[(va - GVA_BASE) / PAGE_SIZE];
++	if (m == 0 || m == VM_GUARD) {
++		return -1;
++	}
++	uint64_t end = g_maps[m].va + (uint64_t)g_maps[m].npages * PAGE_SIZE;
++	return len <= end - va ? (int)m : -1;
++}
++
++/* VM lock held: clean + invalidate the CPU cache over [va, va + len) of mapping m. */
++static void
++vm_cache(uint32_t m, uint64_t va, uint64_t len)
++{
++	uint64_t off = va - g_maps[m].va;
++	for (uint64_t p = off / PAGE_SIZE; p <= (off + len - 1) / PAGE_SIZE; p++) {
++		/* not kernel RAM (the panel buffers): no physmap alias, nothing cached */
++		if (pmap_valid_page((ppnum_t)atop(g_maps[m].pa[p]))) {
++			flush_dcache64((addr64_t)g_maps[m].pa[p], PAGE_SIZE, TRUE);
++		}
++	}
++}
++
++/* Optional dispatch state: constants, textures + samplers, 2-D grid. */
++struct cs_extra {
++	const uint32_t *consts;         /* nconst vec4s, uploaded at c0 */
++	uint32_t nconst;
++	const uint32_t *tex;            /* ntex x 12 dwords (A5XX_TEX_CONST) */
++	const uint32_t *samp;           /* ntex x 4 dwords (A5XX_TEX_SAMP) */
++	uint32_t ntex;
++	uint32_t groups_y;              /* 0 = 1 */
++};
++
++/* A5XX_TEX_CONST for a linear 2-D image: TFMT5_* format, swizzle (4 x 3 bits, x first). */
++static void
++tex_desc(uint32_t *t, uint64_t pa, uint32_t w, uint32_t h, uint32_t pitch, uint32_t fmt, uint32_t swiz)
++{
++	memset(t, 0, 12 * 4);
++	t[0] = ((swiz & 7) << 4) | (((swiz >> 3) & 7) << 7) | (((swiz >> 6) & 7) << 10) | (((swiz >> 9) & 7) << 13) |
++	    (fmt << 22);
++	t[1] = w | (h << 15);
++	t[2] = (pitch << 7) | (1u << 29);                       /* PITCHALIGN 0, 2D */
++	t[3] = ((pitch * h) >> 12) & 0x3fff;                    /* ARRAY_PITCH */
++	t[4] = (uint32_t)pa;                                    /* 32-byte aligned */
++	t[5] = (uint32_t)(pa >> 32) | (1u << 17);               /* DEPTH 1 */
++}
++
++#define TFMT5_8_UNORM           0x03u
++#define TFMT5_8_8_UNORM         0x0fu
++#define TFMT5_8_8_8_8_UNORM     0x30u
++#define SWIZ_XYZW               0x688u
++
++/* A linear RGBA8 2-D image (byte 0 = x). */
++static void
++tex_rgba8(uint32_t *t, uint64_t pa, uint32_t w, uint32_t h, uint32_t pitch)
++{
++	tex_desc(t, pa, w, h, pitch, TFMT5_8_8_8_8_UNORM, SWIZ_XYZW);
++}
++
++/* A5XX_TEX_SAMP: unnormalized coords, clamp to edge, linear or nearest. */
++static void
++samp_unnorm(uint32_t *s, bool linear)
++{
++	uint32_t f = linear ? 1 : 0;
++	s[0] = (f << 1) | (f << 3) | (1u << 5) | (1u << 8) | (1u << 11);
++	s[1] = (1u << 5) | (32u << 8);                         /* UNNORM, MAX_LOD 0.125 */
++	s[2] = 0;
++	s[3] = 0;
++}
++
++/*
++ * One compute dispatch of `groups` x k->local[0] invocations (computerator
++ * a5xx_emit_grid: cs_restore_emit, cs_program_emit, cs_ibo_emit; no consts,
++ * no private memory); the shader binary must already be at shader_pa. Ends
++ * with CACHE_FLUSH_TS writing seq to fence. True if the CP read it all.
++ */
++static bool
++compute_run(vm_offset_t gpu, const struct sweet_kernel *k, uint64_t shader_pa,
++    const uint64_t *buf, const uint32_t *buf_bytes, uint32_t groups, uint64_t fence, uint32_t seq,
++    const struct cs_extra *x)
++{
++	uint32_t gy = x && x->groups_y ? x->groups_y : 1;
++	uint32_t thr = k->double_threadsize ? 1 : 0;     /* FOUR_QUADS : TWO_QUADS */
++
++	/* cs_restore_emit */
++	emit(pkt7(CP_SET_RENDER_MODE, 5)); emit(BYPASS); emit(0); emit(0); emit(0); emit(0);
++	emit(pkt4(R_UCHE_CACHE_INVALIDATE_MIN, 5)); emit(0); emit(0); emit(0); emit(0); emit(0x12);
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	emit(pkt4(R_HLSQ_UPDATE_CNTL, 1)); emit(0x000fffff);
++	emit(pkt4(R_RB_MODE_CNTL, 1)); emit(0x44);
++	emit(pkt4(R_RB_DBG_ECO_CNTL, 1)); emit(0x00100000);
++	emit(pkt4(R_PC_MODE_CNTL, 1)); emit(0x1f);
++	emit(pkt4(R_SP_MODE_CNTL, 1)); emit(0x1e);
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	emit(pkt4(R_SP_DBG_ECO_CNTL, 1)); emit(0x800);          /* A540 (Mesa fd5_emit.c) */
++	emit(pkt4(0x0e04, 1)); emit(0);                         /* HLSQ_DBG_ECO_CNTL */
++#else
++	emit(pkt4(R_SP_DBG_ECO_CNTL, 1)); emit(0x40000800);     /* not A540 */
++#endif
++	emit(pkt4(R_TPL1_MODE_CNTL, 1)); emit(0x544);
++	emit(pkt4(R_HLSQ_TIMEOUT_THRESHOLD_0, 2)); emit(0x80); emit(0);
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	emit(pkt4(R_VPC_DBG_ECO_CNTL, 1)); emit(0x800400);      /* A540 */
++#else
++	emit(pkt4(R_VPC_DBG_ECO_CNTL, 1)); emit(0x400);
++#endif
++	emit(pkt4(R_HLSQ_MODE_CNTL, 1)); emit(1);
++	emit(pkt4(R_VPC_MODE_CNTL, 1)); emit(0);
++	/* cs_program_emit */
++	emit(pkt4(R_SP_SP_CNTL, 1)); emit(0);
++	emit(pkt4(R_HLSQ_CONTROL_0_REG, 1)); emit((thr << 2) | 0x880);
++	emit(pkt4(R_SP_CS_CTRL_REG0, 1));
++	emit((thr << 3) | ((uint32_t)(k->max_half_reg + 1) << 4) | ((uint32_t)(k->max_reg + 1) << 10) |
++	    (k->branchstack << 24) | (1u << 2) /* BUFFER */ | 0x2);
++	emit(pkt4(R_HLSQ_CS_CONFIG, 1)); emit(1);
++	emit(pkt4(R_HLSQ_CS_CNTL, 1)); emit((k->instrlen << 1) | (k->num_bufs ? 1u : 0));
++	emit(pkt4(R_SP_CS_CONFIG, 1)); emit(1);
++	emit(pkt4(R_HLSQ_CS_CONSTLEN, 2)); emit(k->constlen / 4); emit(k->instrlen);
++	emit(pkt4(R_TPL1_CS_TEX_COUNT, 1)); emit(x ? x->ntex : 0);
++	emit(pkt4(R_SP_CS_OBJ_START, 6));
++	emit((uint32_t)shader_pa); emit((uint32_t)(shader_pa >> 32));
++	emit(0);                                /* PVT_MEM_PARAM */
++	emit(0); emit(0);                       /* PVT_MEM_ADDR */
++	emit(0);                                /* PVT_MEM_SIZE */
++	emit(pkt4(R_HLSQ_UPDATE_CNTL, 1)); emit(0x01f00000);
++	emit(pkt4(R_HLSQ_CS_CNTL_0, 2));
++	emit(k->wgid_regid | (0xfcu << 8) | (0xfcu << 16) | (k->localid_regid << 24));
++	emit(1);                                /* HLSQ_CS_CNTL_1 */
++	emit(pkt7(CP_LOAD_STATE4, 3));
++	emit((2u << 16) | (SB4_CS_SHADER << 18) | (k->instrlen << 22));    /* SS4_INDIRECT */
++	emit((uint32_t)shader_pa);              /* STATE_TYPE ST4_SHADER (0) in bits 1:0 */
++	emit((uint32_t)(shader_pa >> 32));
++	/* constants (computerator emit_const), textures + samplers (fd5 emit_textures) */
++	if (x && x->nconst) {
++		emit(pkt7(CP_LOAD_STATE4, 3 + 4 * x->nconst));
++		emit((SB4_CS_SHADER << 18) | (x->nconst << 22));       /* SS4_DIRECT, DST_OFF 0 */
++		emit(1);                                                /* ST4_CONSTANTS */
++		emit(0);
++		for (uint32_t i = 0; i < 4 * x->nconst; i++) {
++			emit(x->consts[i]);
++		}
++	}
++	if (x && x->ntex) {
++		emit(pkt7(CP_LOAD_STATE4, 3 + 4 * x->ntex));
++		emit((SB4_CS_TEX << 18) | (x->ntex << 22));
++		emit(0);                                                /* ST4_SHADER = samplers */
++		emit(0);
++		for (uint32_t i = 0; i < 4 * x->ntex; i++) {
++			emit(x->samp[i]);
++		}
++		emit(pkt7(CP_LOAD_STATE4, 3 + 12 * x->ntex));
++		emit((SB4_CS_TEX << 18) | (x->ntex << 22));
++		emit(1);                                                /* ST4_CONSTANTS = textures */
++		emit(0);
++		for (uint32_t i = 0; i < 12 * x->ntex; i++) {
++			emit(x->tex[i]);
++		}
++		emit(pkt4(R_TPL1_VS_TEX_COUNT, 4)); emit(0); emit(0); emit(0); emit(0);
++		emit(pkt4(R_TPL1_FS_TEX_COUNT, 1)); emit(0);
++	}
++	/* cs_ibo_emit: SSBO sizes (bytes, overflowing from WIDTH into HEIGHT), then addresses */
++	if (k->num_bufs) {
++		emit(pkt7(CP_LOAD_STATE4, 3 + 2 * k->num_bufs));
++		emit((SB4_CS_SSBO << 18) | (k->num_bufs << 22));
++		emit(1);                        /* ST4_CONSTANTS */
++		emit(0);
++		for (uint32_t i = 0; i < k->num_bufs; i++) {
++			emit((buf_bytes[i] & 0xffffu) << 16);
++			emit(buf_bytes[i] >> 16);
++		}
++		emit(pkt7(CP_LOAD_STATE4, 3 + 2 * k->num_bufs));
++		emit((SB4_CS_SSBO << 18) | (k->num_bufs << 22));
++		emit(2);                        /* ST4_UBO */
++		emit(0);
++		for (uint32_t i = 0; i < k->num_bufs; i++) {
++			emit((uint32_t)buf[i]); emit((uint32_t)(buf[i] >> 32));
++		}
++	}
++	/* grid: groups x gy workgroups */
++	emit(pkt4(R_HLSQ_CS_NDRANGE_0, 7));
++	emit(3u | ((k->local[0] - 1) << 2) | ((k->local[1] - 1) << 12) | ((k->local[2] - 1) << 22));
++	emit(k->local[0] * groups); emit(0);
++	emit(k->local[1] * gy); emit(0);
++	emit(k->local[2]); emit(0);
++	emit(pkt4(R_HLSQ_CS_KERNEL_GROUP_X, 3)); emit(1); emit(1); emit(1);
++	emit(pkt7(CP_EXEC_CS, 4)); emit(0); emit(groups); emit(gy); emit(1);
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	emit(pkt7(CP_EVENT_WRITE, 4)); emit(CACHE_FLUSH_TS);
++	emit((uint32_t)fence); emit((uint32_t)(fence >> 32)); emit(seq);
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	return kick(gpu);
++}
++
++/* A kernel's binary in its own page; returns the PA (0 on failure). */
++static uint64_t
++kernel_page(const struct sweet_kernel *k)
++{
++	vm_offset_t va;
++	uint64_t pa = gpu_page(&va);
++	if (pa != 0 && k->size <= PAGE_SIZE) {
++		memcpy((void *)va, k->bin, k->size);
++		flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++	}
++	return k->size <= PAGE_SIZE ? pa : 0;
++}
++
++/* CPU reference of blend.asm: premultiplied source-over, same rounding. */
++static uint32_t
++blend_ref(uint32_t src, uint32_t dst)
++{
++	uint32_t ia = 255 - (src >> 24), out = 0;
++	for (int sh = 0; sh < 32; sh += 8) {
++		uint32_t t = ((dst >> sh) & 0xff) * ia;
++		out |= (((t + 128 + (t >> 8)) >> 8) & 0xff) << sh;
++	}
++	return src + out;
++}
++
++static uint64_t
++usecs(uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / 1000;
++}
++
++/* CPU blend as fast as plain C gets: blend.asm's two-channels-per-op form. */
++static void
++blend_cpu(const uint32_t *src, uint32_t *dst, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t s = src[i], d = dst[i], ia = 255 - (s >> 24);
++		uint32_t rb = (d & 0x00ff00ffu) * ia, ag = ((d >> 8) & 0x00ff00ffu) * ia;
++		rb = ((rb + 0x00800080u + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++		ag = ((ag + 0x00800080u + ((ag >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++		dst[i] = s + (rb | (ag << 8));
++	}
++}
++
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++static bool taimen_gfx_set(vm_offset_t gpu, unsigned mhz);
++static vm_offset_t g_tgpu;      /* the A540's registers (gpu_thread), for the clock measurement */
++
++/* The Pixel 1's fields (GPLL0 600 MHz / 1, 1.5, 2, 3) onto taimen's corners (0235). */
++static bool
++gfx_clock(uint32_t field)
++{
++	unsigned mhz = field == 1 ? 596 : field == 2 ? 414 : field == 3 ? 342 : 257;
++	return g_tgpu != 0 && taimen_gfx_set(g_tgpu, mhz);
++}
++#else
++/* gfx3d RCG = GPLL0 (600 MHz) / div, div in half steps (field 2*div - 1). */
++static bool
++gfx_clock(uint32_t field)
++{
++	wr(mmcc, 0x4004, (5u << 8) | field);
++	wr(mmcc, 0x4000, rd(mmcc, 0x4000) | 1u);
++	return poll(mmcc, 0x4000, 1u, 0, 10);
++}
++#endif
++
++/*
++ * Full-frame benchmark: 1024x1024 pixels (4 MB per buffer, about one
++ * 750x1334 iOS frame), each configuration twice.
++ */
++static void
++bench_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t scratch)
++{
++	const uint32_t n = 1024 * 1024, bytes = n * 4;
++	vm_offset_t sva, dva, cva;
++	uint64_t src = gpu_alloc(&sva, bytes), dst = gpu_alloc(&dva, bytes), cpu = gpu_alloc(&cva, bytes);
++	uint64_t kb = kernel_page(&k_blend), kb4 = kernel_page(&k_blend4);
++	if (src == 0 || dst == 0 || cpu == 0 || kb == 0 || kb4 == 0) {
++		printf("SWEET GPU: bench: no 4 MB buffers\n");
++		return;
++	}
++	static const struct {
++		const char *name;
++		const struct sweet_kernel *k;
++		uint32_t px_per_inv, clk_field, mhz;
++	} cfg[3] = {
++		{"blend 1px", &k_blend, 1, 5, 200},
++		{"blend4 4px", &k_blend4, 4, 5, 200},
++		{"blend4 4px", &k_blend4, 4, 3, 300},
++	};
++	uint32_t *s = (uint32_t *)sva, *d = (uint32_t *)dva, *c = (uint32_t *)cva;
++	volatile uint32_t *fv = (volatile uint32_t *)(scratch_va + 48);
++	for (uint32_t r = 0; r < 6; r++) {
++		uint32_t ci = r / 2, seq = 0x500 + r;
++		if (r % 2 == 0 && !gfx_clock(cfg[ci].clk_field)) {
++			printf("SWEET GPU: bench: gfx3d clock switch to %u MHz TIMEOUT\n", cfg[ci].mhz);
++			return;
++		}
++		for (uint32_t i = 0; i < n; i++) {
++			uint32_t al = (i * 37 + r) & 0xff, ch = al ? (i * 11) % (al + 1) : 0;
++			s[i] = (al << 24) | (ch << 16) | ((ch / 2) << 8) | (ch / 3);
++			d[i] = c[i] = 0xff000000u | ((i * 7) & 0xff) << 16 | ((i * 13) & 0xff) << 8 | (i & 0xff);
++		}
++		uint64_t t0 = mach_absolute_time();
++		flush_dcache64((addr64_t)src, bytes, TRUE);
++		flush_dcache64((addr64_t)dst, bytes, TRUE);
++		uint64_t t1 = mach_absolute_time();
++		uint64_t bufs[2] = {src, dst};
++		uint32_t sizes[2] = {bytes, bytes};
++		bool read = compute_run(gpu, cfg[ci].k, ci == 0 ? kb : kb4, bufs, sizes,
++		    n / cfg[ci].px_per_inv / 64, scratch + 48, seq, NULL);
++		uint64_t t2 = mach_absolute_time();
++		bool done = false;
++		for (unsigned us = 0; us < 500000 && !(done = (*fv == seq)); us += 10) {
++			delay(10);
++			flush_dcache64((addr64_t)scratch + 48, 4, TRUE);
++		}
++		uint64_t t3 = mach_absolute_time();
++		flush_dcache64((addr64_t)dst, bytes, TRUE);
++		uint64_t t4 = mach_absolute_time();
++		blend_cpu(s, c, n);
++		uint64_t t5 = mach_absolute_time();
++		uint32_t bad = 0, first = ~0u;
++		for (uint32_t i = 0; i < n; i++) {
++			if (d[i] != c[i] && bad++ == 0) {
++				first = i;
++			}
++		}
++		printf("SWEET GPU: bench %u %s @%u MHz: %u px; cache clean+inval 8 MB %llu us; GPU submit %llu us, "
++		    "submit->fence %llu us (%s); inval 4 MB %llu us; CPU blend %llu us; GPU vs CPU %u wrong (first %u)\n",
++		    r, cfg[ci].name, cfg[ci].mhz, n, usecs(t1 - t0), usecs(t2 - t1), usecs(t3 - t1),
++		    done ? "done" : read ? "NO FENCE" : "NOT READ", usecs(t4 - t3), usecs(t5 - t4), bad, first);
++		smmu_faults(smmu, "after bench:");
++		if (!done) {
++			cp_state(gpu, "bench stuck:");
++			return;
++		}
++		gpu_wait(1);
++	}
++	(void)gfx_clock(5);
++}
++
++/* RGBA8 test image pixel (premultiplied: every channel <= alpha). */
++static uint32_t
++src_px(uint32_t x, uint32_t y)
++{
++	uint32_t al = (x * 9 + y * 5 + 40) & 0xff, c = al ? (x * 7 + y * 3) % (al + 1) : 0;
++	return (al << 24) | (c << 16) | ((c / 2) << 8) | (c / 3);
++}
++
++/*
++ * sample.asm checks. A: identity placement of a 64x64 image at (16, 16) in a
++ * 128x128 dst, opacity 1 (expect blend_ref, +-1 for float rounding).
++ * B: 2x upscale over the whole dst, opacity 0.5: bilinear weights are
++ * quarters, so out = (sum16 * 255 + d * (8160 - sum16_a)) / 8160 exactly in
++ * integers (sum16 = 16x the bilinear sum; 8160 = 255 * 32); expect +-2.
++ */
++/* Kernel memory from kernel_memory_allocate (pages not contiguous), mapped at a GPU VA. */
++static uint64_t
++vm_buffer(vm_offset_t *va, uint32_t bytes)
++{
++	uint64_t pa[16];
++	uint32_t npages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
++	if (npages > 16 || kmem_alloc(kernel_map, va, npages * PAGE_SIZE, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return 0;
++	}
++	bool contiguous = true;
++	for (uint32_t i = 0; i < npages; i++) {
++		pa[i] = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)(*va + i * PAGE_SIZE)));
++		contiguous = contiguous && (i == 0 || pa[i] == pa[i - 1] + PAGE_SIZE);
++	}
++	uint64_t gva = sweet_gpu_vm_map(pa, npages, false);
++	printf("SWEET GPU: vm buffer %u pages (%s) pa[0] %llx pa[1] %llx -> GPU VA %llx\n", npages,
++	    contiguous ? "contiguous" : "scattered", pa[0], npages > 1 ? pa[1] : 0, gva);
++	return gva;
++}
++
++static void
++sample_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t scratch, bool vm)
++{
++	const uint32_t W = 128, H = 128, SW = 64, SH = 64;
++	vm_offset_t sva, dva;
++	uint64_t ks = kernel_page(&k_sample), src, dst;
++	if (vm) {
++		src = vm_buffer(&sva, SW * SH * 4);
++		dst = vm_buffer(&dva, W * H * 4);
++	} else {
++		src = gpu_alloc(&sva, SW * SH * 4);     /* 16 KB: four pages on 4K */
++		dst = gpu_alloc(&dva, W * H * 4);
++	}
++	if (src == 0 || dst == 0 || ks == 0) {
++		printf("SWEET GPU: sample: no pages\n");
++		return;
++	}
++	uint32_t *s = (uint32_t *)sva, *d = (uint32_t *)dva;
++	volatile uint32_t *fv = (volatile uint32_t *)(scratch_va + 56);
++	for (uint32_t y = 0; y < SH; y++) {
++		for (uint32_t x = 0; x < SW; x++) {
++			s[y * SW + x] = src_px(x, y);
++		}
++	}
++	for (uint32_t t = 0; t < 2; t++) {
++		for (uint32_t i = 0; i < W * H; i++) {
++			d[i] = 0xff000000u | ((i * 7) & 0xff) << 16 | ((i * 13) & 0xff) << 8 | (i & 0xff);
++		}
++		uint32_t orig_d0 = d[0];
++		flush_dcache64((addr64_t)sva, SW * SH * 4, FALSE);
++		flush_dcache64((addr64_t)dva, W * H * 4, FALSE);
++		/* floats as bits: 1.0 3f800000, 0.5 3f000000, 255.0 437f0000, -16.0 c1800000 */
++		uint32_t x0 = t == 0 ? 16 : 0, y0 = x0, w = t == 0 ? SW : W, h = t == 0 ? SH : H;
++		uint32_t consts[16] = {
++			t == 0 ? 0x3f800000u : 0x3f000000u, 0, 0, t == 0 ? 0x3f800000u : 0x3f000000u,
++			t == 0 ? 0xc1800000u : 0, t == 0 ? 0xc1800000u : 0, t == 0 ? 0x3f800000u : 0x3f000000u, 0x3f800000u,
++			0x437f0000u, 0x3f000000u, w - 1, W,
++			x0, y0, 0x3f800000u, 0x3f800000u,  /* source-over */
++		};
++		uint32_t tex[24], samp[8];
++		tex_rgba8(tex, src, SW, SH, SW * 4);
++		tex_rgba8(tex + 12, dst, W, H, W * 4);
++		samp_unnorm(samp, true);
++		samp_unnorm(samp + 4, false);
++		struct cs_extra x = {consts, 4, tex, samp, 2, h};
++		uint64_t bufs[1] = {dst};
++		uint32_t sizes[1] = {W * H * 4};
++		wr(smmu + 0x8000, 0x58, 0xffffffffu);
++		bool read = compute_run(gpu, &k_sample, ks, bufs, sizes, (w + 63) / 64, scratch + 56, 0x600 + t, &x);
++		delay(5000);
++		flush_dcache64((addr64_t)scratch, 64, TRUE);
++		flush_dcache64((addr64_t)dva, W * H * 4, FALSE);
++		uint32_t bad = 0, first = ~0u, maxdiff = 0, want_first = 0;
++		for (uint32_t py = 0; py < H; py++) {
++			for (uint32_t px = 0; px < W; px++) {
++				uint32_t i = py * W + px;
++				uint32_t dd = 0xff000000u | ((i * 7) & 0xff) << 16 | ((i * 13) & 0xff) << 8 | (i & 0xff);
++				uint32_t want;
++				if (t == 0) {
++					bool in = px >= x0 && px < x0 + w && py >= y0 && py < y0 + h;
++					want = in ? blend_ref(src_px(px - x0, py - y0), dd) : dd;
++				} else {
++					/* texel pairs and quarter weights along each axis, clamped */
++					int ax = (px & 1) ? (int)(px / 2) : (int)(px / 2) - 1, ay = (py & 1) ? (int)(py / 2) : (int)(py / 2) - 1;
++					uint32_t wx0 = (px & 1) ? 3 : 1, wy0 = (py & 1) ? 3 : 1;
++					int xs[2] = {ax < 0 ? 0 : ax, ax + 1 > (int)SW - 1 ? (int)SW - 1 : ax + 1};
++					int ys[2] = {ay < 0 ? 0 : ay, ay + 1 > (int)SH - 1 ? (int)SH - 1 : ay + 1};
++					uint32_t wxs[2] = {wx0, 4 - wx0}, wys[2] = {wy0, 4 - wy0}, sum[4] = {0, 0, 0, 0};
++					for (int j = 0; j < 2; j++) {
++						for (int k2 = 0; k2 < 2; k2++) {
++							uint32_t p = src_px((uint32_t)xs[k2], (uint32_t)ys[j]);
++							for (int c = 0; c < 4; c++) {
++								sum[c] += wys[j] * wxs[k2] * ((p >> (8 * c)) & 0xff);
++							}
++						}
++					}
++					want = 0;
++					for (int c = 0; c < 4; c++) {
++						uint32_t dc = (dd >> (8 * c)) & 0xff;
++						uint32_t v = (sum[c] * 255 + dc * (8160 - sum[3]) + 4080) / 8160;
++						want |= (v > 255 ? 255 : v) << (8 * c);
++					}
++				}
++				uint32_t got = d[i], md = 0;
++				for (int c = 0; c < 4; c++) {
++					int df = (int)((got >> (8 * c)) & 0xff) - (int)((want >> (8 * c)) & 0xff);
++					uint32_t a = (uint32_t)(df < 0 ? -df : df);
++					md = a > md ? a : md;
++				}
++				maxdiff = md > maxdiff ? md : maxdiff;
++				if (md > (t == 0 ? 1u : 2u) && bad++ == 0) {
++					first = i;
++					want_first = want;
++				}
++			}
++		}
++		cp_state(gpu, read ? "sample read:" : "sample NOT read (200 ms):");
++		smmu_faults(smmu, "after sample:");
++		printf("SWEET GPU: sample%s %s: fence %x (want %x), max channel diff %u, %u bad (first [%u] = %08x want %08x, "
++		    "d[0] %08x was %08x) -> %s\n", vm ? " (GPU VA)" : "", t == 0 ? "A identity 64x64 at (16,16)" : "B 2x upscale, opacity 0.5",
++		    *fv, 0x600 + t, maxdiff, bad, first, first < W * H ? d[first] : 0, want_first, d[0], orig_d0,
++		    bad == 0 ? "GPU TEXTURED QUAD MATCHES THE CPU" : "wrong");
++		if (!read) {
++			return;
++		}
++		gpu_wait(1);
++	}
++}
++
++/* Service mode (sweetgpu=8). */
++static bool g_ready;
++static vm_offset_t g_gpu, g_scratch_va;
++static uint64_t g_scratch, g_ksample4;
++static uint32_t g_seq = 0x10000;
++
++bool
++sweet_gpu_ready(void)
++{
++	return g_ready;
++}
++
++static uint32_t rb_free(void);
++static void gpu_hung(const char *why);
++
++int
++sweet_gpu_quad(const struct sweet_gpu_quad *q)
++{
++	if (!g_ready) {
++		return ENXIO;
++	}
++	static const uint32_t fmt_bpp[3] = {4, 1, 2}, fmt_code[3] = {TFMT5_8_8_8_8_UNORM, TFMT5_8_UNORM, TFMT5_8_8_UNORM};
++	uint32_t swiz = q->src_swiz;
++	bool swiz_ok = (swiz >> 12) == 0;
++	for (int c = 0; c < 4; c++) {
++		swiz_ok = swiz_ok && ((swiz >> (3 * c)) & 7) <= 5;
++	}
++	if (q->src_fmt > SWEET_GPU_FMT_RG8 || !swiz_ok || q->nedges > 4 ||
++	    q->src_w == 0 || q->src_h == 0 || q->src_w > 16384 || q->src_h > 16384 ||
++	    q->dst_w == 0 || q->dst_h == 0 || q->dst_w > 16384 || q->dst_h > 16384 ||
++	    q->src_pitch % 64 || q->dst_pitch % 64 || q->src_pitch < q->src_w * fmt_bpp[q->src_fmt] ||
++	    q->dst_pitch < q->dst_w * 4 ||
++	    (q->src_va & 63) || (q->dst_va & 63) || q->w == 0 || q->h == 0 ||
++	    q->x0 >= q->dst_w || q->y0 >= q->dst_h || q->w > q->dst_w - q->x0 || q->h > q->dst_h - q->y0 ||
++	    (q->flags & ~15u) || (q->flags & 6u) == 6u) {
++		return EINVAL;
++	}
++	uint64_t slen = (uint64_t)q->src_pitch * q->src_h, dlen = (uint64_t)q->dst_pitch * q->dst_h;
++	if (slen > 0xffffffffu || dlen > 0xffffffffu) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&sweet_gpu_vm_lock);       /* keeps both mappings alive, serializes the ring */
++	int sf = vm_range(q->src_va, slen), df = vm_range(q->dst_va, dlen);
++	if (sf < 0 || df < 0 || g_maps[df].ro) {
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		return EFAULT;
++	}
++	if (!g_ready) {                 /* went off while we waited for the lock */
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		return ENXIO;
++	}
++	/* the dst rows the quad reads and writes */
++	uint64_t drow = q->dst_va + (uint64_t)q->y0 * q->dst_pitch, drows = (uint64_t)q->h * q->dst_pitch;
++	if (!(q->flags & SWEET_GPU_QUAD_SRC_CLEAN)) {
++		vm_cache((uint32_t)sf, q->src_va, slen);
++	}
++	vm_cache((uint32_t)df, drow, drows);
++	/* sample4.asm: 4 pixels per invocation from xa = x0 rounded down to 4 */
++	uint32_t xa = q->x0 & ~3u, groups = (q->x0 + q->w - xa + 3) / 4;
++	uint32_t consts[48] = {
++		q->m[0], q->m[1], q->m[2], q->m[3],
++		q->m[4], q->m[5], 0, 0x3f800000u,
++		0x437f0000u, 0x3f000000u, groups - 1, q->dst_pitch / 4,
++		xa, q->y0,
++		q->flags & (SWEET_GPU_QUAD_ADD | SWEET_GPU_QUAD_COPY) ? 0 : 0x3f800000u,        /* k0 */
++		q->flags & SWEET_GPU_QUAD_COPY ? 0xbf800000u : 0,                               /* k1 - 1 */
++		q->x0, q->x0 + q->w, 0xbf800000u, 0,
++		q->color[0], q->color[1], q->color[2], q->color[3],
++	};
++	for (uint32_t e = 0; e < 4; e++) {             /* c6-c9; unused edges pass everything */
++		consts[24 + 4 * e] = e < q->nedges ? q->edge[e][0] : 0;
++		consts[25 + 4 * e] = e < q->nedges ? q->edge[e][1] : 0;
++		consts[26 + 4 * e] = e < q->nedges ? q->edge[e][2] : 0x3f800000u;
++	}
++	consts[40] = 0x49800000u;                       /* K = 2^20 */
++	uint32_t tex[24], samp[8];
++	tex_desc(tex, q->src_va, q->src_w, q->src_h, q->src_pitch, fmt_code[q->src_fmt], swiz);
++	/* the whole pitch: groups at the right edge read (and keep) the padding */
++	tex_rgba8(tex + 12, q->dst_va, q->dst_pitch / 4, q->dst_h, q->dst_pitch);
++	samp_unnorm(samp, !(q->flags & SWEET_GPU_QUAD_NEAREST));
++	samp_unnorm(samp + 4, false);
++	struct cs_extra x = {consts, 12, tex, samp, 2, q->h};
++	uint64_t bufs[1] = {q->dst_va};
++	uint32_t sizes[1] = {(uint32_t)dlen};
++	uint64_t room_deadline;
++	clock_interval_to_deadline(500, NSEC_PER_MSEC, &room_deadline);
++	while (rb_free() < 512 && mach_absolute_time() < room_deadline) {
++		/* user submits queued ahead: compute_run emits ~200 dwords unchecked */
++	}
++	uint32_t seq = ++g_seq;
++	volatile uint32_t *fv = (volatile uint32_t *)(g_scratch_va + 64);
++	bool read = compute_run(g_gpu, &k_sample4, g_ksample4, bufs, sizes, (groups + 63) / 64, g_scratch + 64, seq, &x);
++	/*
++	 * Wait without the lock (user submits go on meanwhile): spin 0.5 ms
++	 * (delay() wakeups came ms late with the CPUs busy, 0140a), then poll
++	 * every 0.1 ms sleeping: a full-screen quad takes ~2 ms. The caller
++	 * keeps src and dst mapped.
++	 */
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	bool done = false;
++	uint64_t deadline, spin_until;
++	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
++	clock_interval_to_deadline(500, NSEC_PER_USEC, &spin_until);
++	while (read && !(done = (int32_t)(*fv - seq) >= 0) && mach_absolute_time() < deadline) {
++		if (mach_absolute_time() > spin_until) {
++			delay(100);
++		}
++		flush_dcache64((addr64_t)g_scratch + 64, 4, TRUE);
++	}
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	df = vm_range(q->dst_va, dlen);
++	if (df >= 0) {
++		vm_cache((uint32_t)df, drow, drows);
++	}
++	if (!done && g_ready) {
++		gpu_hung("quad timed out");
++	}
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	return done ? 0 : ETIMEDOUT;
++}
++
++/*
++ * User command streams (sweet_gpu.h): IBs into the ring without waiting,
++ * fence page written by the CP. The ring is shared with sweet_gpu_quad
++ * (both under the VM lock); quads wait for the CP to read everything, user
++ * submits only for room (the CP reads past an IB once it has parsed it).
++ */
++static vm_offset_t g_fence_va;
++static uint64_t g_fence_pa;
++static uint32_t g_submit_seq;           /* last submitted */
++/* 0334: who submitted the last fences, for the hang report (kernel submits are not recorded) */
++#define SUBMITTERS 64
++static struct {
++	uint32_t seq;
++	int pid;
++	char name[20];
++} g_subm[SUBMITTERS];
++static uint32_t g_fence_seen;           /* fence value at g_fence_when */
++static uint64_t g_fence_when;
++static int g_max_mhz = 300;
++
++#define CP_INDIRECT_BUFFER_PFE  0x3f
++
++/* Ring dwords free (one slot stays empty: rptr == wptr means empty). */
++static uint32_t
++rb_free(void)
++{
++	return (gr(g_gpu, R_CP_RB_RPTR) - rb_n - 1) & (RB_DWORDS - 1);
++}
++
++static uint32_t
++fence_now(void)
++{
++	flush_dcache64((addr64_t)g_fence_pa, 64, TRUE);
++	return *(volatile uint32_t *)g_fence_va;
++}
++
++/*
++ * 0332: hang recovery, as mainline's a5xx_recover: an RBBM soft reset, then the CP's bring-up
++ * again (cp_test's registers, ring and ME_INIT) with the zap shader resumed through TZ instead
++ * of loaded, CP_SET_SECURE_MODE 0, and the hung submits' fences written as done (their results
++ * are lost; Mesa emits a batch's whole state at its start, so later batches draw). At most
++ * taimengpurecover times a boot (default 4; 0: off until reboot, as before).
++ */
++static uint64_t g_pm4, g_pfp;           /* the CP microcode (cp_test, service mode) */
++static unsigned g_recoveries;
++static void smmu_report(void);
++
++/* a5xx_pm_resume's power islands and the subset of a5xx_hw_init this driver runs */
++static void
++hw_init_regs(vm_offset_t gpu, uint64_t pm4, uint64_t pfp, bool say)
++{
++	/*
++	 * a5xx_pm_resume (A530): power the RB/CCU and SP islands; without them
++	 * the CP hung on the first 2D blit (0126a, RBBM_STATUS c00001c3).
++	 */
++	gw(gpu, R_GPMU_RBCCU_POWER_CNTL, 0x778000);
++	bool rbccu = poll(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1);
++	gw(gpu, R_GPMU_SP_POWER_CNTL, 0x778000);
++	bool sp = poll(gpu, R_GPMU_SP_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1);
++	if (say) {
++		printf("SWEET GPU: RBCCU power %s (%08x), SP power %s (%08x)\n", rbccu ? "on" : "TIMEOUT",
++		    gr(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS), sp ? "on" : "TIMEOUT", gr(gpu, R_GPMU_SP_PWR_CLK_STATUS));
++	}
++
++	/* Subset of a5xx_hw_init (A530 values; HWCG, GPMU firmware, CP_PROTECT left out). */
++	gw(gpu, R_VBIF_RR_QOS_ARB, 3);
++	gw(gpu, R_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
++	gw(gpu, R_RBBM_AHB_CNTL0, 1);
++	gw(gpu, R_UCHE_CACHE_WAYS, 2);
++	gw64(gpu, R_UCHE_TRAP_BASE, 0x0001ffffffff0000ull);
++	gw64(gpu, R_UCHE_WRITE_THRU_BASE, 0x0001ffffffff0000ull);
++	gw64(gpu, R_UCHE_GMEM_RANGE_MIN, 0x00100000);
++	gw64(gpu, R_UCHE_GMEM_RANGE_MAX, 0x00100000 + 0x100000 - 1);   /* 1 MB GMEM */
++	gw(gpu, R_CP_MEQ_THRESHOLDS, 0x40);
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	gw(gpu, R_CP_MERCIU_SIZE, 0x400);       /* A540 (mainline a5xx_gpu.c, kgsl a5xx_start) */
++#else
++	gw(gpu, R_CP_MERCIU_SIZE, 0x40);
++#endif
++	gw(gpu, R_CP_ROQ_THRESHOLDS_2, 0x80000060);
++	gw(gpu, R_CP_ROQ_THRESHOLDS_1, 0x40201b16);
++	gw(gpu, R_PC_DBG_ECO_CNTL, (0x400u << 11) | (0x300u << 22));
++	gw(gpu, R_UCHE_MODE_CNTL, 1u << 29);
++	gw(gpu, R_CP_CHICKEN_DBG, 0x02000000);
++	gw(gpu, R_RBBM_AHB_CNTL1, 0xa6ffffff);
++	gw(gpu, R_RBBM_AHB_CNTL2, 0x3f);
++	gw(gpu, R_TPL1_MODE_CNTL, 2u << 7);     /* highest bank bit 15 */
++	gw(gpu, R_RB_MODE_CNTL, 2u << 1);
++	gw(gpu, R_VPC_DBG_ECO_CNTL, gr(gpu, R_VPC_DBG_ECO_CNTL) | (1u << 10));
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	/* A540 deltas (docs/taimen-gpu-plan.md 2.6, mainline a5xx_hw_init): */
++	gw(gpu, 0x302a, 9);                                             /* VBIF_GATE_OFF_WRREQ_EN */
++	gw(gpu, 0x0e8f, 2);                                             /* UCHE_DBG_ECO_CNTL_2: bank bit 15 */
++	gw(gpu, R_VPC_DBG_ECO_CNTL, gr(gpu, R_VPC_DBG_ECO_CNTL) | (1u << 23));
++	gw(gpu, 0x0e04, gr(gpu, 0x0e04) & ~(1u << 18));                 /* HLSQ_DBG_ECO_CNTL */
++#endif
++	gw(gpu, R_SECVID_TSB_CNTL, 0);
++	gw64(gpu, R_SECVID_TSB_BASE, 0);
++	gw(gpu, R_SECVID_TSB_SIZE, 0);
++	/*
++	 * Every block in 64-bit mode (the CP alone was not enough: the 0127a
++	 * blit faulted at the source PA's low 32 bits).
++	 */
++	static const uint16_t addr_mode[] = {
++		0x0860 /* CP */, 0x0bc1 /* VSC */, 0x0c81 /* GRAS */, 0x0cc5 /* RB */, 0x0d01 /* PC */,
++		0x0e05 /* HLSQ */, 0x0e41 /* VFD */, 0x0e61 /* VPC */, 0x0e80 /* UCHE */, 0x0ec1 /* SP */,
++		0x0f01 /* TPL1 */, R_SECVID_TSB_ADDR_MODE,
++	};
++	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
++		gw(gpu, addr_mode[i], 1);
++	}
++	gw64(gpu, R_CP_ME_INSTR_BASE, pm4);
++	gw64(gpu, R_CP_PFP_INSTR_BASE, pfp);
++	gw64(gpu, R_CP_RB_BASE, rb_pa);
++	/* BUFSZ log2(16 KB / 8) = 11, BLKSZ log2(32 / 8) = 2 (mainline), NO_UPDATE */
++	gw(gpu, R_CP_RB_CNTL, 11u | (2u << 8) | (1u << 27));
++}
++
++static void
++me_init(void)
++{
++	emit(pkt7(CP_ME_INIT, 8));
++	emit(0x2f);
++	emit(0x3);
++	emit(0x20000000);
++	emit(0);
++	emit(0);
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	emit(0);                /* A540: no microcode workarounds (a5xx_me_init) */
++#else
++	emit(0xb);              /* A530 token-end-sync workaround */
++#endif
++	emit(0);
++	emit(0);
++}
++
++/* VM lock held, g_ready false. */
++static bool
++gpu_recover(const char *why)
++{
++	int max = 4;
++	(void)PE_parse_boot_argn("taimengpurecover", &max, sizeof(max));
++	if (g_gpu == 0 || g_pm4 == 0 || max <= 0 || g_recoveries >= (unsigned)max) {
++		if (max > 0 && g_recoveries >= (unsigned)max) {
++			printf("SWEET GPU: no recovery: %u done already (taimengpurecover=%d)\n", g_recoveries, max);
++		}
++		return false;
++	}
++	g_recoveries++;
++	uint64_t t0 = mach_absolute_time();
++	vm_offset_t gpu = g_gpu;
++	gw(gpu, R_RBBM_SW_RESET_CMD, 1);
++	(void)gr(gpu, R_RBBM_SW_RESET_CMD);
++	delay(100);
++	gw(gpu, R_RBBM_SW_RESET_CMD, 0);
++	delay(1000);
++	uint32_t rptr = gr(gpu, R_CP_RB_RPTR), st = gr(gpu, R_RBBM_STATUS);
++	hw_init_regs(gpu, g_pm4, g_pfp, false);
++	rb_n = 0;
++	me_init();
++	volatile uint32_t *mark = (volatile uint32_t *)(g_scratch_va + 80);
++	mark[0] = 0;
++	mark[1] = 0;
++	flush_dcache64((addr64_t)g_scratch + 80, 8, TRUE);
++	emit(pkt7(CP_MEM_WRITE, 3));
++	emit((uint32_t)g_scratch + 80);
++	emit((uint32_t)(g_scratch >> 32));
++	emit(0x7ec0e700u | g_recoveries);
++	gw(gpu, R_CP_PFP_ME_CNTL, 0);   /* clear ME_HALT */
++	bool cp = kick(gpu);
++	delay(1000);
++	flush_dcache64((addr64_t)g_scratch + 80, 8, TRUE);
++	bool landed = mark[0] == (0x7ec0e700u | g_recoveries);
++	uint64_t r1 = 0;
++	int64_t r = -1;
++	bool secure_left = false;
++	if (cp && landed) {
++		/* qcom_scm_set_remote_state(SCM_GPU_ZAP_SHADER_RESUME 0, pas id): svc 1 (boot) cmd 0x0a */
++		r = scm_call(1, 0x0a, 2, 0, GPU_PAS_ID, 0, &r1);
++		if (r == 0) {
++			emit(pkt7(CP_SET_SECURE_MODE, 1));
++			emit(0);
++			emit(pkt7(CP_MEM_WRITE, 3));
++			emit((uint32_t)g_scratch + 84);
++			emit((uint32_t)(g_scratch >> 32));
++			emit(0x5ec0de00u | g_recoveries);
++			bool k = kick(gpu);
++			delay(1000);
++			flush_dcache64((addr64_t)g_scratch + 80, 8, TRUE);
++			secure_left = k && mark[1] == (0x5ec0de00u | g_recoveries);
++		}
++	}
++	if (!(cp && landed && secure_left)) {
++		cp_state(gpu, "recovery failed:");
++		printf("SWEET GPU: recovery %u FAILED (%s): RPTR after reset %u, RBBM_STATUS %08x; ring %s, marker %08x, "
++		    "zap resume %lld/%llx, secure mode %s\n", g_recoveries, why, rptr, st, cp ? "read" : "NOT read",
++		    mark[0], r, r1, secure_left ? "left" : "NOT left");
++		return false;
++	}
++	/* the hung submits' fences and the kernel quads' as done, by the CPU and then by the CP */
++	*(volatile uint32_t *)g_fence_va = g_submit_seq;
++	flush_dcache64((addr64_t)g_fence_pa, 64, TRUE);
++	*(volatile uint32_t *)(g_scratch_va + 64) = g_seq;
++	flush_dcache64((addr64_t)g_scratch + 64, 4, TRUE);
++	emit(pkt7(CP_EVENT_WRITE, 4));
++	emit(CACHE_FLUSH_TS);
++	emit((uint32_t)g_fence_pa);
++	emit((uint32_t)(g_fence_pa >> 32));
++	emit(g_submit_seq);
++	(void)kick(gpu);
++	g_fence_seen = g_submit_seq;
++	g_fence_when = 0;
++	smmu_report();
++	g_ready = true;
++	printf("SWEET GPU: recovered (%s) in %llu ms: soft reset (RPTR %u, RBBM_STATUS %08x), CP restarted, zap resumed, "
++	    "secure mode left, fences done up to %u (recovery %u of %d)\n", why, usecs(mach_absolute_time() - t0) / 1000,
++	    rptr, st, g_submit_seq, g_recoveries, max);
++	return true;
++}
++
++/* VM lock held: declare the GPU hung, then recover it if we can. */
++static void
++gpu_hung(const char *why)
++{
++	g_ready = false;
++	cp_state(g_gpu, why);
++	smmu_faults(g_smmu, why);
++	uint32_t f = fence_now(), first = f + 1;
++	if (g_subm[first % SUBMITTERS].seq == first) {
++		printf("SWEET GPU: hung (%s): fence %u, submitted %u; the first unfinished submit (%u) is %s's [%d]\n", why,
++		    f, g_submit_seq, first, g_subm[first % SUBMITTERS].name, g_subm[first % SUBMITTERS].pid);
++	} else {
++		printf("SWEET GPU: hung (%s): fence %u, submitted %u; the first unfinished submit (%u) is the kernel's\n",
++		    why, f, g_submit_seq, first);
++	}
++	if (!gpu_recover(why)) {
++		printf("SWEET GPU: GPU service off until reboot\n");
++	}
++}
++
++/* VM lock held: log (rate-limited) and clear a recorded SMMU fault, with the mapping below it. */
++static void
++smmu_report(void)
++{
++	static uint32_t logged;
++	vm_offset_t cb = g_smmu + 0x8000;
++	uint32_t fsr = rd(cb, 0x58);
++	if ((fsr & ~0x600u) == 0) {     /* bits 9-10: descriptor format only */
++		return;
++	}
++	uint64_t far = ((uint64_t)rd(cb, 0x64) << 32) | rd(cb, 0x60);
++	if (logged < 32) {
++		logged++;
++		int64_t below = -1;
++		if (far >= GVA_BASE && far - GVA_BASE < (uint64_t)GVA_PAGES * PAGE_SIZE && g_owner != NULL) {
++			for (int64_t p = (int64_t)((far - GVA_BASE) / PAGE_SIZE); p >= 0 && below < 0; p--) {
++				uint32_t m = g_owner[p];
++				if (m != 0 && m != VM_GUARD) {
++					below = m;
++				}
++			}
++		}
++		printf("SWEET GPU: SMMU fault (non-fatal) FSR %08x FAR %llx FSYNR0 %08x; mapping below: %llx + %llx\n",
++		    fsr, far, rd(cb, 0x68), below >= 0 ? g_maps[below].va : 0,
++		    below >= 0 ? (uint64_t)g_maps[below].npages * PAGE_SIZE : 0);
++	}
++	wr(cb, 0x58, fsr);      /* write-1-to-clear */
++}
++
++uint64_t sweet_gpu_ring_wait;
++
++int
++sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
++{
++	if (!g_ready || g_fence_va == 0) {
++		return ENXIO;
++	}
++	if (n == 0 || n > SWEET_GPU_MAX_IBS) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	int ret = 0;
++	for (uint32_t i = 0; i < n && ret == 0; i++) {
++		if (ib[i].dwords == 0 || ib[i].dwords > 0xfffffu || (ib[i].iova & 3)) {
++			ret = EINVAL;
++		} else if (vm_range(ib[i].iova, (uint64_t)ib[i].dwords * 4) < 0) {
++			ret = EFAULT;
++		}
++	}
++	smmu_report();
++	uint32_t need = 4 * n + 6 + 5;
++	uint64_t deadline;
++	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
++	uint64_t w0 = mach_absolute_time();
++	while (ret == 0 && g_ready && rb_free() < need) {
++		if (mach_absolute_time() > deadline) {
++			gpu_hung("submit: ring full");
++			ret = g_ready ? 0 : ETIMEDOUT;
++			clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
++		}
++	}
++	sweet_gpu_ring_wait += mach_absolute_time() - w0;
++	if (ret == 0 && !g_ready) {
++		ret = ENXIO;
++	}
++	if (ret == 0) {
++		for (uint32_t i = 0; i < n; i++) {
++			emit(pkt7(CP_INDIRECT_BUFFER_PFE, 3));
++			emit((uint32_t)ib[i].iova);
++			emit((uint32_t)(ib[i].iova >> 32));
++			emit(ib[i].dwords);
++		}
++		emit(pkt7(CP_SET_RENDER_MODE, 5)); emit(0); emit(0); emit(0); emit(0); emit(0);
++		uint32_t seq = ++g_submit_seq;
++		g_subm[seq % SUBMITTERS].seq = seq;
++		g_subm[seq % SUBMITTERS].pid = proc_selfpid();
++		proc_selfname(g_subm[seq % SUBMITTERS].name, sizeof(g_subm[0].name));
++		emit(pkt7(CP_EVENT_WRITE, 4)); emit(CACHE_FLUSH_TS);
++		emit((uint32_t)g_fence_pa); emit((uint32_t)(g_fence_pa >> 32)); emit(seq);
++		flush_dcache64((addr64_t)rb_pa, RB_DWORDS * 4, TRUE);
++		gw(g_gpu, R_CP_RB_WPTR, rb_n);
++		*seqno = seq;
++	}
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	return ret;
++}
++
++int
++sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
++{
++	if (g_fence_va == 0) {
++		return ENXIO;
++	}
++	uint64_t deadline, spin_until;
++	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
++	clock_interval_to_deadline(2, NSEC_PER_MSEC, &spin_until);
++	for (;;) {
++		uint32_t f = fence_now();
++		if ((int32_t)(f - seqno) >= 0) {
++			return 0;
++		}
++		if (!g_ready) {
++			return ENXIO;
++		}
++		uint64_t now = mach_absolute_time();
++		lck_mtx_lock(&sweet_gpu_vm_lock);
++		if (f != g_fence_seen || g_fence_when == 0) {
++			g_fence_seen = f;
++			g_fence_when = now;
++		} else if (g_ready && f != g_submit_seq && usecs(now - g_fence_when) > 2000000) {
++			gpu_hung("wait: fence stuck 2 s");
++		}
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		if (now > deadline) {
++			return ETIMEDOUT;
++		}
++		if (now > spin_until) {
++			delay(200);     /* past 2 ms, poll every ~0.2 ms without holding a CPU */
++		}
++	}
++}
++
++void
++sweet_gpu_set_fence_page(uintptr_t kva, uint64_t pa)
++{
++	g_fence_pa = pa;
++	g_fence_va = (vm_offset_t)kva;
++}
++
++void
++sweet_gpu_get_info(struct sweet_gpu_info *info)
++{
++	*info = (struct sweet_gpu_info){
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++		.chip_id = 0x05040001u,         /* A540 v1 (MSM8998, live.dts qcom,chipid) */
++#else
++		.chip_id = 0x05030002u,         /* A530 v2 (MSM8996 Pro) */
++#endif
++		.gmem_size = 0x100000u,
++		.gmem_base = 0x100000u,
++		.max_freq = (uint64_t)g_max_mhz * 1000000u,
++		.fence_pa = g_fence_pa,
++	};
++}
++
++/*
++ * sweetgpuclk=400: the 401.8 MHz corner; 600: GPLL0 undivided, inside the
++ * 624 MHz corner (MSM8996 Pro max; 600 is the closest GPLL0 rate, mmpll9
++ * stays untouched). GFX rail (PMI8994 S2) first to that corner's ceiling
++ * voltage (downstream msm8996 gfx_cpr qcom,cpr-voltage-ceiling: 825 mV at
++ * 401.8, 1015 mV at 624; open loop, no CPR), above 510 MHz VDD_MX to super
++ * turbo over the RPM, read back, then gfx3d = GPLL0 / 1.5 (field 2) or / 1
++ * (field 1). mem-acc is already in its high-voltage setting (0 at boot,
++ * corner-acc-map <1 0>). VM lock held: no quad runs meanwhile.
++ */
++extern bool sweet_rpm_mx_corner(uint32_t corner);
++
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++static bool
++gfx_raise(int mhz)
++{
++	if (mhz == 710) {
++		return g_tgpu != 0 && taimen_gfx_set(g_tgpu, 710);      /* corner 8 (0261) */
++	}
++	return gfx_clock(mhz == 600 ? 1 : 2);      /* 596 or 414 MHz, rail and MX first */
++}
++#else
++static bool
++gfx_raise(int mhz)
++{
++	uint8_t sub = 0, v = 0;
++	uint32_t mv = mhz == 600 ? 1015 : 825;
++	if (!sweet_pmic_read(GFX_S2, 0x05, &sub) || (sub != 8 && sub != 9)) {
++		return false;
++	}
++	if (mhz == 600 && !sweet_rpm_mx_corner(7)) {
++		return false;
++	}
++	uint8_t vset = (uint8_t)((mv - (sub == 9 ? 80 : 0)) / 5);
++	if (!sweet_pmic_write(GFX_S2, 0x41, vset)) {
++		return false;
++	}
++	delay(4000);                    /* slew up to 270 mV, then settle */
++	if (!sweet_pmic_read(GFX_S2, 0x41, &v) || v != vset) {
++		printf("SWEET GPU: S2 vset %u, want %u: clock stays\n", v, vset);
++		return false;
++	}
++	return gfx_clock(mhz == 600 ? 1 : 2);
++}
++#endif
++
++
++/*
++ * Full-screen source-over quads, average us of 5: 750x1334 (pitch 3072) on the Pixel 1, taimen's
++ * 1125x2436 canvas (pitch 4608) on taimen. Scattered kernel pages through the GPU VA window, like
++ * an IOSurface: boot 57 got no 4 MB contiguous buffer on the 4K kernel and returned 0 silently,
++ * so every failure is logged now (0236).
++ */
++static uint64_t
++quad_bench(void)
++{
++	static vm_offset_t va[2];
++	static uint64_t gva[2];
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	const uint32_t w = 1125, pitch = 4608, h = 2436;
++#else
++	const uint32_t w = 750, pitch = 3072, h = 1334;
++#endif
++	const uint32_t bytes = (pitch * h + PAGE_MASK) & ~PAGE_MASK, np = bytes / PAGE_SIZE;
++	for (int b = 0; b < 2 && gva[1] == 0; b++) {
++		uint64_t *pages = kalloc_data(np * sizeof(uint64_t), Z_WAITOK);
++		if (pages == NULL || kmem_alloc(kernel_map, &va[b], bytes, KMA_DATA | KMA_ZERO,
++		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			printf("SWEET GPU: quad bench: no %u-byte buffer\n", bytes);
++			if (pages != NULL) {
++				kfree_data(pages, np * sizeof(uint64_t));
++			}
++			return 0;
++		}
++		for (uint32_t i = 0; i < np; i++) {
++			pages[i] = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)(va[b] + i * PAGE_SIZE)));
++		}
++		uint32_t *p = (uint32_t *)va[b];
++		for (uint32_t i = 0; i < pitch / 4 * h; i++) {
++			p[i] = b ? 0xff000000u | (i * 0x10305u) : src_px(i % (pitch / 4), i / (pitch / 4));
++		}
++		flush_dcache64((addr64_t)va[b], bytes, FALSE);
++		gva[b] = sweet_gpu_vm_map(pages, np, false);    /* copies the list */
++		kfree_data(pages, np * sizeof(uint64_t));
++		if (gva[b] == 0) {
++			printf("SWEET GPU: quad bench: GPU VA map of %u pages failed\n", np);
++			return 0;
++		}
++	}
++	struct sweet_gpu_quad q = {
++		.src_va = gva[0], .dst_va = gva[1],
++		.src_w = w, .src_h = h, .src_pitch = pitch,
++		.dst_w = w, .dst_h = h, .dst_pitch = pitch,
++		.w = w, .h = h,
++		.m = {0x3f800000u, 0, 0, 0x3f800000u, 0, 0},
++		.color = {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u}, .src_swiz = SWIZ_XYZW,
++	};
++	uint64_t t0 = mach_absolute_time();
++	for (int i = 0; i < 5; i++) {
++		int r = sweet_gpu_quad(&q);
++		if (r != 0) {
++			printf("SWEET GPU: quad bench: %ux%u quad %d -> %d\n", w, h, i, r);
++			return 0;
++		}
++	}
++	return usecs(mach_absolute_time() - t0) / 5;
++}
++
++/* sweet_gpu_quad once, on scattered kernel buffers (sample_test A through the API). */
++static void
++api_selftest(void)
++{
++	vm_offset_t sva, dva;
++	uint64_t src = vm_buffer(&sva, 64 * 64 * 4), dst = vm_buffer(&dva, 128 * 128 * 4);
++	if (src == 0 || dst == 0) {
++		printf("SWEET GPU: api selftest: no buffers\n");
++		return;
++	}
++	uint32_t *s = (uint32_t *)sva, *d = (uint32_t *)dva;
++	for (uint32_t i = 0; i < 64 * 64; i++) {
++		s[i] = src_px(i % 64, i / 64);
++	}
++	struct sweet_gpu_quad q = {
++		.src_va = src, .dst_va = dst,
++		.src_w = 64, .src_h = 64, .src_pitch = 256,
++		.dst_w = 128, .dst_h = 128, .dst_pitch = 512,
++		.y0 = 16, .h = 64,
++		.m = {0x3f800000u, 0, 0, 0x3f800000u, 0, 0xc1800000u},
++		.color = {0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u}, .src_swiz = SWIZ_XYZW,
++	};
++	/* source-over at x0 16 (4-aligned), source-over and copy at x0 13, w 61 */
++	static const struct { uint32_t x0, w, tx, flags; } t[3] = {
++		{16, 64, 0xc1800000u, 0}, {13, 61, 0xc1500000u, 0}, {13, 61, 0xc1500000u, SWEET_GPU_QUAD_COPY},
++	};
++	int r = 0;
++	uint32_t bad = 0;
++	uint64_t t0 = 0, t1 = 0;
++	for (int k = 0; k < 3; k++) {
++		for (uint32_t i = 0; i < 128 * 128; i++) {
++			d[i] = 0xff000000u | ((i * 7) & 0xff) << 16 | ((i * 13) & 0xff) << 8 | (i & 0xff);
++		}
++		q.x0 = t[k].x0, q.w = t[k].w, q.m[4] = t[k].tx, q.flags = t[k].flags;
++		uint64_t a0 = mach_absolute_time();
++		int rk = sweet_gpu_quad(&q);
++		if (k == 0) {
++			t0 = a0, t1 = mach_absolute_time();
++		}
++		r = r ? r : rk;
++		for (uint32_t i = 0; i < 128 * 128; i++) {
++			uint32_t px = i % 128, py = i / 128;
++			uint32_t dd = 0xff000000u | ((i * 7) & 0xff) << 16 | ((i * 13) & 0xff) << 8 | (i & 0xff);
++			bool in = px >= t[k].x0 && px < t[k].x0 + t[k].w && py >= 16 && py < 80;
++			uint32_t sp = in ? src_px(px - t[k].x0, py - 16) : 0;
++			uint32_t want = !in ? dd : t[k].flags ? sp : blend_ref(sp, dd);
++			for (int c = 0; c < 32; c += 8) {
++				int df = (int)((d[i] >> c) & 0xff) - (int)((want >> c) & 0xff);
++				if (df > 1 || df < -1) {
++					bad++;
++					break;
++				}
++			}
++		}
++	}
++	/* rejected: rect past the dst edge, unmapped src */
++	struct sweet_gpu_quad e1 = q, e2 = q;
++	e1.x0 = 100;
++	e2.src_va = 0x3ff000000ull;
++	int r1 = sweet_gpu_quad(&e1), r2 = sweet_gpu_quad(&e2);
++	printf("SWEET GPU: api selftest: sweet_gpu_quad -> %d in %llu us, %u bad pixels; bad rect -> %d, unmapped -> %d -> %s\n",
++	    r, usecs(t1 - t0), bad, r1, r2, r == 0 && bad == 0 && r1 == EINVAL && r2 == EFAULT ? "API OK" : "API WRONG");
++}
++
++/* Step 4.1: fill.asm and blend.asm, checked by the CPU. */
++static void
++compute_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t scratch)
++{
++	const uint32_t groups = 16, n = 64 * groups, bytes = n * 4;
++	vm_offset_t ava, bva, wva;
++	uint64_t a = gpu_page(&ava), b = gpu_page(&bva), w = gpu_page(&wva);
++	uint64_t kfill = kernel_page(&k_fill), kblend = kernel_page(&k_blend);
++	if (a == 0 || b == 0 || w == 0 || kfill == 0 || kblend == 0 || bytes > PAGE_SIZE) {
++		printf("SWEET GPU: no compute pages\n");
++		return;
++	}
++	uint32_t *pa_ = (uint32_t *)ava, *pb = (uint32_t *)bva, *want = (uint32_t *)wva;
++	volatile uint32_t *fv = (volatile uint32_t *)(scratch_va + 32);
++
++	for (uint32_t t = 0; t < 2; t++) {
++		if (t == 0) {
++			memset(pa_, 0xee, bytes);
++		} else {
++			for (uint32_t i = 0; i < n; i++) {
++				/* premultiplied source: every channel <= alpha */
++				uint32_t al = (i * 37) & 0xff, c = al ? (i * 11) % (al + 1) : 0;
++				pa_[i] = (al << 24) | (c << 16) | ((c / 2) << 8) | (c / 3);
++				pb[i] = 0xff000000u | ((i * 7) & 0xff) << 16 | ((i * 13) & 0xff) << 8 | (i & 0xff);
++				want[i] = blend_ref(pa_[i], pb[i]);
++			}
++		}
++		flush_dcache64((addr64_t)a, PAGE_SIZE, TRUE);
++		flush_dcache64((addr64_t)b, PAGE_SIZE, TRUE);
++		wr(smmu + 0x8000, 0x58, 0xffffffffu);
++		uint64_t bufs[2] = {a, b};
++		uint32_t sizes[2] = {bytes, bytes};
++		bool read = compute_run(gpu, t == 0 ? &k_fill : &k_blend, t == 0 ? kfill : kblend,
++		    bufs, sizes, groups, scratch + 32, 0x400 + t, NULL);
++		delay(5000);
++		flush_dcache64((addr64_t)scratch, 64, TRUE);
++		flush_dcache64((addr64_t)a, PAGE_SIZE, TRUE);
++		flush_dcache64((addr64_t)b, PAGE_SIZE, TRUE);
++		const uint32_t *o = t == 0 ? pa_ : pb;
++		uint32_t bad = 0, first = ~0u;
++		for (uint32_t i = 0; i < n; i++) {
++			uint32_t w = t == 0 ? (i ^ 0x5a5a0000u) : want[i];
++			if (o[i] != w && bad++ == 0) {
++				first = i;
++			}
++		}
++		cp_state(gpu, read ? "compute read:" : "compute NOT read (200 ms):");
++		smmu_faults(smmu, "after compute:");
++		printf("SWEET GPU: compute %s, %u pixels: fence %x (want %x), %u wrong (first [%u] = %08x want %08x); "
++		    "out[1..3] %08x %08x %08x -> %s\n", t == 0 ? "fill" : "blend (premultiplied source-over)", n,
++		    *fv, 0x400 + t, bad, first, first < n ? o[first] : 0,
++		    first < n ? (t == 0 ? first ^ 0x5a5a0000u : want[first]) : 0, o[1], o[2], o[3],
++		    bad == 0 ? (t == 0 ? "GPU SHADER WORKS" : "GPU BLEND MATCHES THE CPU") : "wrong");
++		if (!read) {
++			return;
++		}
++		gpu_wait(1);
++	}
++}
++
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++/*
++ * GPU clock on taimen (E4, docs/taimen-gpu-plan.md 2.2 step 10, 2.3; 0234): GPUPLL0 (Fabia) at
++ * twice the gfx3d rate with out_even undivided, gfx3d RCG = out_even / 2 (source 1, field 3).
++ * Boot 48: ABL left the PLL off at L/CAL_L 0x1a, FRAC 0xc555 (514 MHz VCO) and USER_CTL 0x107
++ * (out_even / 2). The rail (PM8005 S1, FTS426: mV in 0x40/0x41) goes up to the corner's ceiling
++ * first when it is below it, LSB then MSB (the FTS426 may latch on the high byte; gfx3d is on XO
++ * meanwhile, so the brief in-between value is harmless), MX through the RPM above 414 MHz;
++ * mem-acc stays 0 (its setting from 414 MHz up), and the rail stays where it is when the clock
++ * goes down. No CPR, no GPMU. 670 and 710 MHz (corners 7-8, 0261): the fused open-loop voltage of
++ * the top fuse corner, 1024 mV (this phone's Linux ran 710 MHz at 988 mV closed loop), MX turbo.
++ */
++extern bool sweet_rpm_rail_level(uint32_t type, uint32_t level);
++
++static vm_offset_t g_gpucc;
++
++static uint32_t
++taimen_gfx_measure(vm_offset_t gpu)
++{
++	gw(gpu, 0x464, 1);                      /* RBBM_PERFCTR_CNTL */
++	gw(gpu, 0xbb0, 0);                      /* CP_PERFCTR_CP_SEL_0 = PERF_CP_ALWAYS_COUNT */
++	uint32_t c0 = gr(gpu, 0x3a0), a0 = gr(gpu, 0x4d2);
++	delay(10000);
++	uint32_t c1 = gr(gpu, 0x3a0), a1 = gr(gpu, 0x4d2);
++	return a1 != a0 ? (uint32_t)((uint64_t)(c1 - c0) * 192 / (a1 - a0) / 10) : 0;
++}
++
++static bool
++taimen_gfx_set(vm_offset_t gpu, unsigned mhz)
++{
++	static const struct {
++		unsigned mhz, l, frac, mv, mx;
++	} row[] = {
++		{257, 0x1a, 0xc555, 725, 128}, {342, 0x23, 0xa000, 775, 128}, {414, 0x2b, 0x2000, 880, 128},
++		{515, 0x35, 0xa555, 920, 256}, {596, 0x3e, 0x1555, 970, 256},
++		{670, 0x45, 0xcaaa, 1024, 384}, {710, 0x49, 0xf555, 1024, 384},
++	};
++	unsigned r = 0;
++	while (r < sizeof(row) / sizeof(row[0]) && row[r].mhz != mhz) {
++		r++;
++	}
++	if (r == sizeof(row) / sizeof(row[0])) {
++		printf("SWEET GPU: no %u MHz row (257, 342, 414, 515, 596, 670, 710)\n", mhz);
++		return false;
++	}
++	vm_offset_t cc = g_gpucc != 0 ? g_gpucc : (g_gpucc = ml_io_map(GPUCC_PA, 0x2000));
++	uint8_t lo = 0, hi = 0;
++	if (cc == 0 || !sweet_pmic_read(0x514, 0x40, &lo) || !sweet_pmic_read(0x514, 0x41, &hi)) {
++		return false;
++	}
++	unsigned have = (unsigned)hi << 8 | lo;
++	/* gfx3d on XO while the PLL changes */
++	wr(cc, 0x1074, 0);
++	wr(cc, 0x1070, 0x3);
++	if (!poll(cc, 0x1070, 1u, 0, 1)) {
++		printf("SWEET GPU: gfx3d rcg to XO: timeout\n");
++		return false;
++	}
++	if (row[r].mx > 128 && !sweet_rpm_rail_level(0x786d7772u, row[r].mx)) {    /* "rwmx" */
++		return false;
++	}
++	if (row[r].mv > have) {
++		unsigned mv = row[r].mv;
++		bool ok = sweet_pmic_write(0x514, 0x40, (uint8_t)mv) && sweet_pmic_write(0x514, 0x41, (uint8_t)(mv >> 8));
++		delay(4000);
++		ok = ok && sweet_pmic_read(0x514, 0x40, &lo) && sweet_pmic_read(0x514, 0x41, &hi);
++		printf("SWEET GPU: S1 %u -> %u mV: %s (reads %u)\n", have, mv, ok ? "written" : "FAILED",
++		    (unsigned)hi << 8 | lo);
++		if (!ok || ((unsigned)hi << 8 | lo) != mv) {
++			return false;
++		}
++		have = mv;
++	}
++	wr(cc, 0x0, 0);                                         /* PLL off */
++	wr(cc, 0x4, row[r].l);
++	wr(cc, 0x8, row[r].l);                                  /* CAL_L = L (downstream set_rate) */
++	wr(cc, 0x38, row[r].frac);
++	wr(cc, 0xc, (rd(cc, 0xc) & ~0xf07u));                   /* out_even / 1, outputs off */
++	wr(cc, 0x2c, 0);                                        /* OPMODE STANDBY */
++	wr(cc, 0x0, rd(cc, 0x0) | (1u << 2));                   /* RESET_N */
++	wr(cc, 0x2c, 1);                                        /* OPMODE RUN */
++	delay(50);
++	if (!poll(cc, 0x0, 1u << 31, 1u << 31, 1)) {
++		printf("SWEET GPU: GPUPLL0 L %#x did not lock (mode %08x opmode %08x)\n", row[r].l, rd(cc, 0x0),
++		    rd(cc, 0x2c));
++		wr(cc, 0x0, 0);
++		return false;
++	}
++	wr(cc, 0xc, rd(cc, 0xc) | 7u);                          /* main, aux, even outputs */
++	wr(cc, 0x0, rd(cc, 0x0) | 1u);                          /* OUTCTRL */
++	wr(cc, 0x1074, (1u << 8) | 3u);                         /* gfx3d = out_even / 2 */
++	wr(cc, 0x1070, 0x3);
++	bool upd = poll(cc, 0x1070, 1u, 0, 1);
++	uint32_t got = taimen_gfx_measure(gpu);
++	printf("SWEET GPU: gfx3d %u MHz (L %#x frac %#x, S1 %u mV, MX %u): pll mode %08x user %08x rcg %08x/%08x %s, measured %u MHz\n",
++	    mhz, row[r].l, row[r].frac, have, row[r].mx, rd(cc, 0x0), rd(cc, 0xc), rd(cc, 0x1070), rd(cc, 0x1074),
++	    upd ? "ok" : "UPDATE TIMEOUT", got);
++	return upd && got * 100 > mhz * 95 && got * 100 < mhz * 105;
++}
++#endif
++
++/* Step 2: command processor. */
++/*
++ * 0332: taimengpuhang=S: S seconds after the service is up, hang the CP on purpose (a
++ * CP_WAIT_REG_MEM on a word never written, in the ring), wait for the fence, and check the
++ * GPU again after the recovery.
++ */
++static void
++hang_test(void *arg, wait_result_t result)
++{
++	(void)result;
++	gpu_sleep((unsigned)(uintptr_t)arg);
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (!g_ready || rb_free() < 64) {
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		printf("SWEET GPU: hang test: service not up or ring full, not run\n");
++		return;
++	}
++	*(volatile uint32_t *)(g_scratch_va + 88) = 0;
++	flush_dcache64((addr64_t)g_scratch + 88, 4, TRUE);
++	emit(pkt7(CP_WAIT_REG_MEM, 6));
++	emit(3u | (1u << 4));           /* WRITE_EQ, poll memory */
++	emit((uint32_t)g_scratch + 88);
++	emit((uint32_t)(g_scratch >> 32));
++	emit(0xbadc0de1u);
++	emit(0xffffffffu);
++	emit(16);
++	uint32_t seq = ++g_submit_seq;
++	emit(pkt7(CP_EVENT_WRITE, 4));
++	emit(CACHE_FLUSH_TS);
++	emit((uint32_t)g_fence_pa);
++	emit((uint32_t)(g_fence_pa >> 32));
++	emit(seq);
++	flush_dcache64((addr64_t)rb_pa, RB_DWORDS * 4, TRUE);
++	gw(g_gpu, R_CP_RB_WPTR, rb_n);
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	printf("SWEET GPU: hang test: the CP waits for a word never written (fence %u)\n", seq);
++	uint64_t t0 = mach_absolute_time();
++	int r = sweet_gpu_wait(seq, 15000);
++	printf("SWEET GPU: hang test: wait -> %d after %llu ms; service %s, %u recoveries\n", r,
++	    usecs(mach_absolute_time() - t0) / 1000, g_ready ? "up" : "OFF", g_recoveries);
++	if (g_ready) {
++		api_selftest();
++	}
++}
++
++static void
++hang_test_start(void)
++{
++	int secs = 0;
++	thread_t thread;
++	if (PE_parse_boot_argn("taimengpuhang", &secs, sizeof(secs)) && secs > 0 &&
++	    kernel_thread_start(hang_test, (void *)(uintptr_t)secs, &thread) == KERN_SUCCESS) {
++		printf("SWEET GPU: hang test in %d s (taimengpuhang)\n", secs);
++		thread_deallocate(thread);
++	}
++}
++
++static void
++cp_test(vm_offset_t gpu, int level)
++{
++	uint64_t pm4, pfp;
++	uint32_t pm4_len, pfp_len;
++	if (!blob("GPU-PM4", &pm4, &pm4_len) || !blob("GPU-PFP", &pfp, &pfp_len)) {
++		printf("SWEET GPU: no GPU-PM4/GPU-PFP in the payload, no CP test\n");
++		return;
++	}
++	vm_offset_t smmu = ml_io_map(SMMU_PA, 0x10000);
++	if (smmu == 0) {
++		return;
++	}
++	g_smmu = smmu;
++	printf("SWEET GPU: SMMU sCR0 %08x IDR0 %08x IDR1 %08x SMR0 %08x S2CR0 %08x CB0 SCTLR %08x\n",
++	    rd(smmu, 0), rd(smmu, 0x20), rd(smmu, 0x24), rd(smmu, 0x800), rd(smmu, 0xc00), rd(smmu, 0x8000));
++	unsigned si = 0;
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	/*
++	 * docs/taimen-gpu-plan.md 3.1: do not assume SMR0 is free. Log every valid SMR, reuse one that
++	 * matches stream 0 exactly, else take the first invalid one; stop if another SMR already
++	 * covers stream 0, if CB0 is already enabled, or if the CB space is not at +0x8000.
++	 */
++	uint32_t idr0 = rd(smmu, 0x20), idr1 = rd(smmu, 0x24);
++	unsigned nsmr = idr0 & 0xffu, cbbase = (1u << (((idr1 >> 28) & 7u) + 1)) * ((idr1 >> 31) ? 0x10000u : 0x1000u);
++	int pick = -1, free_si = -1;
++	const char *refuse = NULL;
++	for (unsigned i = 0; i < nsmr && i < 128; i++) {
++		uint32_t smr = rd(smmu, 0x800 + 4 * i), s2cr = rd(smmu, 0xc00 + 4 * i);
++		if (!(smr & (1u << 31))) {
++			if (free_si < 0) {
++				free_si = (int)i;
++			}
++			continue;
++		}
++		uint32_t id = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
++		printf("SWEET GPU: SMMU valid SMR%u %08x (id %#x mask %#x) S2CR%u %08x\n", i, smr, id, mask, i, s2cr);
++		if ((id & ~mask) == 0) {
++			if (id == 0 && mask == 0 && pick < 0) {
++				pick = (int)i;
++			} else {
++				refuse = "a valid SMR already covers stream 0";
++			}
++		}
++	}
++	if (pick < 0) {
++		pick = free_si;
++	}
++	if (refuse == NULL && pick < 0) {
++		refuse = "no free SMR";
++	}
++	if (refuse == NULL && (rd(smmu, 0x8000) & 1u)) {
++		refuse = "CB0 SCTLR already enabled";
++	}
++	if (refuse == NULL && cbbase != 0x8000u) {
++		refuse = "CB space not at +0x8000";
++	}
++	printf("SWEET GPU: SMMU NUMSMRG %u NUMCB %u CB base +%#x; using SMR %d%s%s\n", nsmr, idr1 & 0xffu, cbbase,
++	    pick, refuse ? ": STOP, " : "", refuse ? refuse : "");
++	if (refuse != NULL) {
++		return;
++	}
++	si = (unsigned)pick;
++#endif
++	if (!smmu_identity(smmu, si)) {
++		printf("SWEET GPU: no GPU memory access without the SMMU set up, stop\n");
++		return;
++	}
++	vm_offset_t ring_va, scratch_va;
++	uint64_t scratch = gpu_page(&scratch_va);
++	rb_pa = gpu_alloc(&ring_va, RB_DWORDS * 4);
++	if (rb_pa == 0 || scratch == 0) {
++		printf("SWEET GPU: no ring/scratch page\n");
++		return;
++	}
++	rb = (uint32_t *)ring_va;
++	printf("SWEET GPU: pm4 %llx (%u) pfp %llx (%u) ring %llx scratch %llx\n",
++	    pm4, pm4_len, pfp, pfp_len, rb_pa, scratch);
++	flush_dcache64((addr64_t)pm4, pm4_len, TRUE);
++	flush_dcache64((addr64_t)pfp, pfp_len, TRUE);
++	gpu_wait(11);
++
++	hw_init_regs(gpu, pm4, pfp, true);
++	cp_state(gpu, "before ME start:");
++
++	rb_n = 0;
++	me_init();
++	emit(pkt7(CP_MEM_WRITE, 3));
++	emit((uint32_t)scratch);
++	emit((uint32_t)(scratch >> 32));
++	emit(0xc0ffee01);
++	emit(pkt7(CP_NOP, 0));
++	flush_dcache64((addr64_t)scratch, PAGE_SIZE, TRUE);
++
++	gw(gpu, R_CP_PFP_ME_CNTL, 0);   /* clear ME_HALT */
++	bool read = kick(gpu);
++	delay(1000);
++	flush_dcache64((addr64_t)scratch, 64, TRUE);
++	uint32_t got = *(volatile uint32_t *)scratch_va;
++	cp_state(gpu, read ? "ring consumed:" : "ring NOT consumed (200 ms):");
++	smmu_faults(smmu, "after ring:");
++	printf("SWEET GPU: scratch %08x -> %s\n", got,
++	    got == 0xc0ffee01 ? "CP_MEM_WRITE landed: COMMAND PROCESSOR WORKS" : "no write");
++	if (level >= 3 && read && got == 0xc0ffee01) {
++		/* Leave secure mode (see the header). */
++		gpu_wait(11);
++		if (!zap_load()) {
++			printf("SWEET GPU: no zap shader, the GPU stays secure: no blit test\n");
++			return;
++		}
++		gpu_wait(2);
++		emit(pkt7(CP_SET_SECURE_MODE, 1));
++		emit(0);
++		emit(pkt7(CP_MEM_WRITE, 3));
++		emit((uint32_t)scratch + 8);
++		emit((uint32_t)(scratch >> 32));
++		emit(0x5ec0de00);
++		read = kick(gpu);
++		delay(1000);
++		flush_dcache64((addr64_t)scratch, 64, TRUE);
++		cp_state(gpu, read ? "after CP_SET_SECURE_MODE 0:" : "CP_SET_SECURE_MODE 0 NOT read:");
++		smmu_faults(smmu, "after CP_SET_SECURE_MODE 0:");
++		printf("SWEET GPU: marker after secure-mode packet %08x (want 5ec0de00)\n",
++		    *(volatile uint32_t *)(scratch_va + 8));
++		gpu_wait(2);
++		if (level >= 8) {
++			(void)gfx_clock(3);     /* 300 MHz */
++			g_ksample4 = kernel_page(&k_sample4);
++			if (g_ksample4 == 0 || !vm_init(smmu)) {
++				printf("SWEET GPU: service bring-up FAILED\n");
++				return;
++			}
++			g_gpu = gpu;
++			g_scratch = scratch;
++			g_scratch_va = scratch_va;
++			g_pm4 = pm4;
++			g_pfp = pfp;
++			g_ready = true;
++			printf("SWEET GPU: service ready (300 MHz, GPU VA window 8-16 GB)\n");
++			api_selftest();
++			int mhz = 300;
++			(void)PE_parse_boot_argn("sweetgpuclk", &mhz, sizeof(mhz));
++			g_max_mhz = 300;
++			uint64_t us300 = quad_bench();
++			if (mhz == 400 || mhz == 600 || mhz == 710) {
++				lck_mtx_lock(&sweet_gpu_vm_lock);
++				bool ok = gfx_raise(mhz);
++				lck_mtx_unlock(&sweet_gpu_vm_lock);
++				g_max_mhz = ok ? mhz : 300;
++				uint64_t usx = ok ? quad_bench() : 0;
++				printf("SWEET GPU: full-screen quad %llu us at 300 MHz, %llu us at %d MHz (%s)\n",
++				    us300, usx, mhz, !ok ? "switch FAILED" : mhz == 600 ? "S2 1015 mV, MX turbo, GPLL0/1" :
++				    "S2 825 mV, GPLL0/1.5");
++				if (ok) {
++					api_selftest();
++				}
++			} else {
++				printf("SWEET GPU: full-screen quad %llu us at 300 MHz\n", us300);
++			}
++			hang_test_start();
++			return;
++		}
++		if (level >= 7) {
++			(void)gfx_clock(3);     /* 300 MHz */
++			bool vm = vm_init(smmu);
++			printf("SWEET GPU: GPU VA window 8-16 GB %s\n", vm ? "ready" : "FAILED");
++			if (vm) {
++				sample_test(gpu, smmu, scratch_va, scratch, true);
++			}
++			return;
++		}
++		blit_test(gpu, smmu, scratch_va, scratch);
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++		/* E4 (0234): taimengpuclk=MHZ, then the blits again at that clock */
++		int mhz = 0;
++		if (PE_parse_boot_argn("taimengpuclk", &mhz, sizeof(mhz)) && mhz > 19) {
++			printf("SWEET GPU: XO measured %u MHz\n", taimen_gfx_measure(gpu));
++			if (taimen_gfx_set(gpu, (unsigned)mhz)) {
++				blit_test(gpu, smmu, scratch_va, scratch);
++			}
++		}
++#endif
++		if (level >= 4) {
++			gpu_wait(2);
++			compute_test(gpu, smmu, scratch_va, scratch);
++		}
++		if (level >= 6) {
++			gpu_wait(2);
++			(void)gfx_clock(3);     /* 300 MHz */
++			sample_test(gpu, smmu, scratch_va, scratch, false);
++		} else if (level >= 5) {
++			gpu_wait(2);
++			bench_test(gpu, smmu, scratch_va, scratch);
++		}
++	}
++}
++
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++/*
++ * Adreno 540 power-up at XO (docs/taimen-gpu-plan.md 2.2; boot 50 with the same sequence in the
++ * perf thread: the GPU answered, VBIF_VERSION 0x200a0000, ALWAYSON counting). PM8005 S1 is left
++ * as ABL set it (752 mV, on: enough for XO and the 257 MHz corner), or set so if found off.
++ * Returns the GPU's register mapping, or 0 after logging where it stopped.
++ */
++static vm_offset_t
++taimen_power_up(void)
++{
++	vm_offset_t g146 = ml_io_map(0x146000, 0x1000), cc = ml_io_map(GPUCC_PA, 0x2000);
++	uint8_t en = 0, lo = 0, hi = 0;
++	if (g146 == 0 || cc == 0) {
++		printf("SWEET GPU: map failed\n");
++		return 0;
++	}
++	bool s1 = sweet_pmic_read(0x514, 0x46, &en) && sweet_pmic_read(0x514, 0x40, &lo) &&
++	    sweet_pmic_read(0x514, 0x41, &hi);
++	printf("SWEET GPU: taimen: S1 %s en %02x %u mV; gpucc cx %08x gx %08x misc %08x gfx3d %08x\n",
++	    s1 ? "ok" : "UNREADABLE", en, (unsigned)hi << 8 | lo, rd(cc, 0x1004), rd(cc, 0x1094), rd(cc, 0x130),
++	    rd(cc, 0x1098));
++	/*
++	 * Boot 78c (after two boot images ABL refused) found S1 off (en 00): set ABL's 752 mV
++	 * and switch it on, as the MSM8996 path does with its S2.
++	 */
++	for (int attempt = 0; s1 && attempt < 3 && (!(en & 0x80) || ((unsigned)hi << 8 | lo) < 700); attempt++) {
++		bool ok = sweet_pmic_write(0x514, 0x40, 752 & 0xff) && sweet_pmic_write(0x514, 0x41, 752 >> 8) &&
++		    sweet_pmic_write(0x514, 0x46, 0x80);
++		delay(1000 + attempt * 10000);
++		s1 = sweet_pmic_read(0x514, 0x46, &en) && sweet_pmic_read(0x514, 0x40, &lo) &&
++		    sweet_pmic_read(0x514, 0x41, &hi);
++		printf("SWEET GPU: taimen: S1 was off, switched on (%s, try %d): en %02x %u mV\n",
++		    ok ? "written" : "write FAILED", attempt + 1, en, (unsigned)hi << 8 | lo);
++	}
++	if (!s1 || !(en & 0x80) || ((unsigned)hi << 8 | lo) < 700) {
++		printf("SWEET GPU: GFX rail off or below 700 mV, stop\n");
++		return 0;
++	}
++	wr(g146, 0x40, rd(g146, 0x40) | 1u);                            /* gcc_bimc_gfx_clk */
++	bool bimc = poll(g146, 0x40, 1u << 31, 0, 1);
++	wr(cc, 0x1004, rd(cc, 0x1004) & ~1u);                           /* CX GDSC */
++	bool cx = poll(cc, 0x1008, 1u << 31, 1u << 31, 1);
++	delay(10);
++	wr(cc, 0x1074, 0);                                              /* gfx3d RCG: XO */
++	wr(cc, 0x1070, 0x3);
++	bool r1 = poll(cc, 0x1070, 1u, 0, 1);
++	wr(cc, 0x10b4, 0);                                              /* rbbmtimer RCG: XO */
++	wr(cc, 0x10b0, 0x3);
++	bool r2 = poll(cc, 0x10b0, 1u, 0, 1);
++	printf("SWEET GPU: bimc_gfx %s, cx gdsc %s (%08x), rcg gfx3d %s rbbm %s\n", bimc ? "on" : "TIMEOUT",
++	    cx ? "on" : "TIMEOUT", rd(cc, 0x1008), r1 ? "ok" : "TIMEOUT", r2 ? "ok" : "TIMEOUT");
++	if (!(bimc && cx && r1 && r2)) {
++		return 0;
++	}
++	wr(cc, 0x1090, 1u);                                             /* GX BCR pulse */
++	delay(1);
++	wr(cc, 0x1090, 0);
++	wr(cc, 0x130, rd(cc, 0x130) | (1u << 4));                       /* GMEM reset pulse */
++	delay(1);
++	wr(cc, 0x130, rd(cc, 0x130) & ~(1u << 4));
++	wr(cc, 0x130, rd(cc, 0x130) & ~1u);                             /* clamp off */
++	wr(cc, 0x1094, rd(cc, 0x1094) & ~1u);                           /* GX GDSC */
++	bool gx = poll(cc, 0x1094, 1u << 31, 1u << 31, 1);
++	delay(10);
++	wr(cc, 0x1098, rd(cc, 0x1098) | (1u << 14) | (1u << 13));       /* retain mem, periph */
++	wr(cc, 0x1098, rd(cc, 0x1098) | 1u);
++	bool b1 = poll(cc, 0x1098, 1u << 31, 0, 1);
++	wr(cc, 0x10d0, rd(cc, 0x10d0) | 1u);                            /* rbbmtimer: after GX (boot 49) */
++	bool b2 = poll(cc, 0x10d0, 1u << 31, 0, 1);
++	printf("SWEET GPU: gx gdsc %s (%08x misc %08x), branches gfx3d %s (%08x) rbbm %s (%08x)\n",
++	    gx ? "on" : "TIMEOUT", rd(cc, 0x1094), rd(cc, 0x130), b1 ? "on" : "OFF", rd(cc, 0x1098),
++	    b2 ? "on" : "OFF", rd(cc, 0x10d0));
++	if (!(gx && b1 && b2)) {
++		return 0;
++	}
++	vm_offset_t gpu = ml_io_map(GPU_PA, 0x40000);
++	if (gpu == 0) {
++		printf("SWEET GPU: GPU map failed\n");
++		return 0;
++	}
++	printf("SWEET GPU: reading GPU registers\n");
++	uint32_t vbif = rd(gpu, 0x3000 * 4), status = rd(gpu, 0x4f5 * 4), aon0 = rd(gpu, 0x4d2 * 4);
++	delay(1000);
++	uint32_t aon1 = rd(gpu, 0x4d2 * 4);
++	printf("SWEET GPU: VBIF_VERSION %08x RBBM_STATUS %08x ALWAYSON %08x -> %08x (%s)\n",
++	    vbif, status, aon0, aon1, aon1 != aon0 ? "counting: GPU alive" : "not counting");
++	return aon1 != aon0 ? gpu : 0;
++}
++
++
++static void
++gpu_thread(void *arg, wait_result_t result)
++{
++	(void)result;
++	g_level = (int)(uintptr_t)arg;
++	gpu_sleep(10);
++	vm_offset_t gpu = taimen_power_up();
++	g_tgpu = gpu;
++	if (gpu != 0 && g_level >= 2) {
++		gpu_wait(11);
++		cp_test(gpu, g_level);
++	}
++	printf("SWEET GPU: bring-up thread done\n");
++}
++#else
++static void
++gpu_thread(void *arg, wait_result_t result)
++{
++	(void)result;
++	g_level = (int)(uintptr_t)arg;
++	if (g_level >= 8) {
++		/* as soon as the PMIC answers (sweet_keys maps SPMI during boot) */
++		uint8_t t;
++		for (int i = 0; i < 60 && !sweet_pmic_read(GFX_S2, 0x04, &t); i++) {
++			gpu_sleep(1);
++		}
++	} else {
++		gpu_sleep(40);
++	}
++	vm_offset_t mm = ml_io_map(MMCC_PA, 0x10000);
++	vm_offset_t gcc = ml_io_map(GCC_PA + 0x9000, 0x1000);
++	vm_offset_t gcc46 = ml_io_map(GCC_PA + 0x46000, 0x1000);
++	vm_offset_t memacc = ml_io_map(MEMACC_PA, 0x1000);
++	mmcc = mm;
++	if (mm == 0 || gcc == 0 || gcc46 == 0 || memacc == 0) {
++		printf("SWEET GPU: map failed\n");
++		return;
++	}
++
++	/* 1. Read-only state. */
++	uint8_t s2[7] = {0};
++	static const uint8_t s2regs[7] = {0x04, 0x05, 0x08, 0x40, 0x41, 0x45, 0x46};
++	bool s2ok = false;
++	/* the first answers can be partial (0160d: type 00): read again a few times */
++	for (int attempt = 0; attempt < 10 && !(s2ok && s2[0] == 0x1c); attempt++) {
++		if (attempt > 0) {
++			gpu_sleep(1);
++		}
++		s2ok = true;
++		for (int i = 0; i < 7; i++) {
++			s2ok = s2ok && sweet_pmic_read(GFX_S2, s2regs[i], &s2[i]);
++		}
++	}
++	printf("SWEET GPU: S2 %s type %02x subtype %02x status %02x range %02x vset %02x (%u) mode %02x en %02x; mem-acc %08x\n",
++	    s2ok ? "ok" : "UNREADABLE", s2[0], s2[1], s2[2], s2[3], s2[4], s2[4], s2[5], s2[6],
++	    rd(memacc, 4));
++	dump(mm, gcc, gcc46, "at boot:");
++	gpu_wait(11);
++
++	/* 2. GFX rail. Range 0 only: FTS2 (subtype 8) 5 mV steps from 0, FTS2.5 (9) from 80 mV. */
++	if (!s2ok || s2[0] != 0x1c || s2[3] != 0 || (s2[1] != 8 && s2[1] != 9)) {
++		printf("SWEET GPU: S2 not a range-0 FTS2/2.5 regulator, stop\n");
++		return;
++	}
++	if (!(s2[6] & 0x80)) {
++		uint8_t vset = (uint8_t)((745 - (s2[1] == 9 ? 80 : 0)) / 5);
++		bool ok = false;
++		uint8_t en = 0, v = 0, st = 0;
++		/* the enable did not stick once (0154b: en 00, GPU never came up): retry */
++		for (int attempt = 0; attempt < 5 && !(ok && (en & 0x80)); attempt++) {
++			ok = sweet_pmic_write(GFX_S2, 0x41, vset) && sweet_pmic_write(GFX_S2, 0x46, 0x80);
++			delay(1000 + attempt * 10000);
++			(void)(sweet_pmic_read(GFX_S2, 0x46, &en) && sweet_pmic_read(GFX_S2, 0x41, &v) &&
++			    sweet_pmic_read(GFX_S2, 0x08, &st));
++			printf("SWEET GPU: S2 enable %s (try %d): en %02x vset %u status %02x\n",
++			    ok && (en & 0x80) ? "ok" : "FAILED", attempt + 1, en, v, st);
++		}
++		if (!ok || !(en & 0x80)) {
++			return;
++		}
++	} else {
++		printf("SWEET GPU: S2 already on (vset %u), left as is\n", s2[4]);
++	}
++	gpu_wait(11);
++
++	/* 3. CX side: GPU GDSC + AHB clock. */
++	bool cx = gdsc_on(mm, 0x4034);
++	bool ahb = branch_on(mm, 0x403c);
++	printf("SWEET GPU: gpu_gdsc %s %08x, ahb %s %08x\n", cx ? "on" : "TIMEOUT", rd(mm, 0x4034),
++	    ahb ? "on" : "TIMEOUT", rd(mm, 0x403c));
++	gpu_wait(11);
++
++	/* 4. GX: release IO clamp, GDSC on, retain mem/periph on the core branch. */
++	wr(mm, 0x4300, rd(mm, 0x4300) & ~1u);
++	bool gx = gdsc_on(mm, 0x4024);
++	wr(mm, 0x4028, rd(mm, 0x4028) | (1u << 14) | (1u << 13));
++	printf("SWEET GPU: gx_gdsc %s %08x clamp %08x\n", gx ? "on" : "TIMEOUT", rd(mm, 0x4024), rd(mm, 0x4300));
++	gpu_wait(11);
++
++	/* 5. Clocks: gfx3d = GPLL0 (src 5) / 3 (div field 2*3-1), rbbmtimer = XO. */
++	wr(mm, 0x4004, (5u << 8) | 5u);
++	wr(mm, 0x4000, rd(mm, 0x4000) | 1u);
++	bool r1 = poll(mm, 0x4000, 1u, 0, 10);
++	wr(mm, 0x4094, (0u << 8) | 0u);
++	wr(mm, 0x4090, rd(mm, 0x4090) | 1u);
++	bool r2 = poll(mm, 0x4090, 1u, 0, 10);
++	bool b1 = branch_on(mm, 0x4028), b2 = branch_on(mm, 0x40b0);
++	bool g1 = branch_on(gcc, 0x10), g2 = branch_on(gcc46, 0x18);
++	printf("SWEET GPU: rcg gfx3d %s rbbm %s; branches gfx3d %s rbbm %s mmss_bimc_gfx %s bimc_gfx %s\n",
++	    r1 ? "ok" : "TIMEOUT", r2 ? "ok" : "TIMEOUT", b1 ? "on" : "OFF", b2 ? "on" : "OFF",
++	    g1 ? "on" : "OFF", g2 ? "on" : "OFF");
++	dump(mm, gcc, gcc46, "after power-up:");
++	if (!(cx && ahb && gx && b1 && b2 && g1 && g2)) {
++		printf("SWEET GPU: not all on, no GPU register access\n");
++		return;
++	}
++	gpu_wait(11);
++
++	/* 6. GPU registers. */
++	vm_offset_t gpu = ml_io_map(GPU_PA, 0x40000);
++	if (gpu == 0) {
++		printf("SWEET GPU: GPU map failed\n");
++		return;
++	}
++	printf("SWEET GPU: reading GPU registers\n");
++	uint32_t vbif = rd(gpu, 0x3000 * 4);
++	uint32_t status = rd(gpu, 0x4f5 * 4);
++	uint32_t aon0 = rd(gpu, 0x4d2 * 4);
++	delay(1000);
++	uint32_t aon1 = rd(gpu, 0x4d2 * 4);
++	printf("SWEET GPU: VBIF_VERSION %08x RBBM_STATUS %08x ALWAYSON %08x -> %08x (%s)\n",
++	    vbif, status, aon0, aon1, aon1 != aon0 ? "counting: GPU alive" : "not counting");
++	if ((int)(uintptr_t)arg >= 2 && aon1 != aon0) {
++		gpu_wait(11);
++		cp_test(gpu, (int)(uintptr_t)arg);
++	}
++}
++#endif
++
++void
++sweet_gpu_init(void)
++{
++	int on = 0;
++	thread_t thread;
++	if (!PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	if (on > TAIMEN_GPU_MAX_LEVEL) {
++		printf("SWEET GPU: sweetgpu=%d capped at %d on taimen\n", on,
++		    TAIMEN_GPU_MAX_LEVEL);
++		on = TAIMEN_GPU_MAX_LEVEL;
++	}
++#endif
++	if (kernel_thread_start(gpu_thread, (void *)(uintptr_t)on, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+new file mode 100644
+index 0000000..4f59e6c
+--- /dev/null
++++ b/bsd/dev/sweet_gpu.h
+@@ -0,0 +1,112 @@
++/*
++ * Adreno 530 kernel API (bsd/dev/sweet_gpu.c), used by the SweetGPU user
++ * client (iokit/Kernel/arm/SweetGPU.cpp). The struct is also the user
++ * client's quad argument, so its layout is ABI.
++ */
++#ifndef _SWEET_GPU_H
++#define _SWEET_GPU_H
++
++#include <sys/cdefs.h>
++#include <stdint.h>
++#include <stdbool.h>
++
++__BEGIN_DECLS
++
++/*
++ * Textured quad: for each pixel (X, Y) of the dst rect (x0, y0, w, h) on
++ * the inner side of the nedges edges (a (X+.5) + b (Y+.5) + c >= 0),
++ * (u, v) = (m[0] m[2]; m[1] m[3]) (X + .5, Y + .5) + (m[4], m[5]) in src
++ * texels (unnormalized), s = bilinear (flags bit 0: nearest) sample of src,
++ * clamped to its edge, channels picked by src_swiz, times color (per
++ * channel); dst = s + dst * (1 - s.a) (source-over; flags SWEET_GPU_QUAD_ADD:
++ * min(s + dst, 1), SWEET_GPU_QUAD_COPY: s). dst is 4 bytes per pixel,
++ * premultiplied, alpha in byte 3 (BGRA8 or RGBA8); src is src_fmt. Images at
++ * GPU VAs from sweet_gpu_vm_map (64-byte aligned); pitches in bytes, multiples
++ * of 64 (the texture unit rounds a pitch up to 64: with any other pitch it
++ * reads past the image, faults and hangs, 0140a). dst must be in a writable
++ * mapping.
++ */
++struct sweet_gpu_quad {
++	uint64_t src_va, dst_va;
++	uint32_t src_w, src_h, src_pitch;
++	uint32_t dst_w, dst_h, dst_pitch;
++	uint32_t x0, y0, w, h;
++	uint32_t m[6];          /* float bits: a, b, c, d, tx, ty */
++	uint32_t reserved;      /* 0 (was opacity: use color) */
++	uint32_t flags;
++	uint32_t color[4];      /* float bits, per channel in memory order */
++	uint32_t src_fmt;       /* SWEET_GPU_FMT_* */
++	uint32_t src_swiz;      /* 4 x 3 bits, channel x first: 0-3 texel x y z w, 4 = 0, 5 = 1 (0x688 = xyzw) */
++	uint32_t nedges;        /* 0-4 */
++	uint32_t edge[4][3];    /* float bits a, b, c */
++};
++
++#define SWEET_GPU_FMT_RGBA8     0u      /* 4 bytes per pixel */
++#define SWEET_GPU_FMT_R8        1u      /* 1 byte */
++#define SWEET_GPU_FMT_RG8       2u      /* 2 bytes */
++
++#define SWEET_GPU_QUAD_NEAREST  1u
++#define SWEET_GPU_QUAD_ADD      2u
++#define SWEET_GPU_QUAD_COPY     4u
++#define SWEET_GPU_QUAD_SRC_CLEAN 8u     /* no CPU writes to the source since its last clean: skip it */
++
++/* True once the GPU is up (sweetgpu=8) and accepts work. */
++bool sweet_gpu_ready(void);
++
++/*
++ * Map npages pages (PAGE_SIZE each) at a new GPU VA; 0 on failure. A
++ * read-only mapping can only be a quad source (SMMU entries read-only).
++ */
++uint64_t sweet_gpu_vm_map(const uint64_t *pa, uint32_t npages, bool readonly);
++
++/* Unmap a VA returned by sweet_gpu_vm_map. */
++void sweet_gpu_vm_unmap(uint64_t va);
++
++/*
++ * Run one quad and wait for it; 0 on success, else an errno value. After a
++ * timeout (GPU hung) the service is off until reboot: ENXIO from then on.
++ */
++int sweet_gpu_quad(const struct sweet_gpu_quad *q);
++
++/*
++ * Command submission for user-space drivers (Mesa freedreno through the
++ * SweetGPU user client). Each IB is a CP_INDIRECT_BUFFER_PFE of dwords
++ * dwords at a GPU VA inside a mapping; after them the ring writes the
++ * submit's sequence number to the fence page (CACHE_FLUSH_TS). Returns 0
++ * and the sequence number, ENXIO (GPU off), EINVAL, EFAULT (IB outside the
++ * mapped window) or ETIMEDOUT (ring full for 500 ms: hung, service off).
++ */
++struct sweet_gpu_ib {
++	uint64_t iova;
++	uint32_t dwords;
++	uint32_t pad;
++};
++#define SWEET_GPU_MAX_IBS       256u
++
++int sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno);
++/* mach time sweet_gpu_submit spent waiting for ring room (SweetGPU logs it) */
++extern uint64_t sweet_gpu_ring_wait;
++
++/*
++ * Wait until submit seqno has completed: 0, ETIMEDOUT after timeout_ms, or
++ * ENXIO (GPU off; also when the fence has not moved for 2 s with work
++ * outstanding: the GPU is declared hung and the service goes off).
++ */
++int sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms);
++
++struct sweet_gpu_info {
++	uint32_t chip_id;               /* core << 24 | major << 16 | minor << 8 | patch */
++	uint32_t gmem_size;
++	uint64_t gmem_base;
++	uint64_t max_freq;              /* Hz */
++	uint64_t fence_pa;              /* page: u32 last completed seqno at +0 */
++};
++
++void sweet_gpu_get_info(struct sweet_gpu_info *info);
++
++/* The fence page (SweetGPU allocates it so that it can map it into clients). */
++void sweet_gpu_set_fence_page(uintptr_t kva, uint64_t pa);
++
++__END_DECLS
++
++#endif /* _SWEET_GPU_H */
+diff --git a/bsd/dev/sweet_gpu_shaders.h b/bsd/dev/sweet_gpu_shaders.h
+new file mode 100644
+index 0000000..a01b8cd
+--- /dev/null
++++ b/bsd/dev/sweet_gpu_shaders.h
+@@ -0,0 +1,153 @@
++/*
++ * Adreno 530 compute kernels for sweet_gpu.c, generated by tools/ir3asm
++ * (tools/build-ir3asm.sh) from tools/gpu-shaders/*.asm. Do not edit.
++ */
++/* k_fill: generated by tools/ir3asm from tools/gpu-shaders/fill.asm */
++static const uint32_t k_fill_bin[32] = {
++	0x5a5a0000, 0x204cc00d, 0x00000000, 0x204cc009, 0x200600c0, 0x46d00004, 0x00000000, 0x00000200,
++	0x00000004, 0x42100004, 0x00000000, 0x00000200, 0x20020004, 0x46d00008, 0x000d0004, 0x43f0000c,
++	0x00000000, 0x00000500, 0x04000619, 0xc7260008, 0x00000000, 0x03000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
++static const struct sweet_kernel k_fill = {
++	.bin = k_fill_bin, .size = sizeof(k_fill_bin),
++	.instrlen = 1, .constlen = 0, .max_reg = 3, .max_half_reg = -1,
++	.double_threadsize = 1, .branchstack = 0,
++	.local = {64, 1, 1}, .localid_regid = 0x0, .wgid_regid = 0xc0, .num_bufs = 1,
++};
++/* k_blend: generated by tools/ir3asm from tools/gpu-shaders/blend.asm */
++static const uint32_t k_blend_bin[128] = {
++	0x00000000, 0x204cc009, 0x00ff00ff, 0x204cc014, 0x00800080, 0x204cc015, 0x000000ff, 0x204cc016,
++	0x200600c0, 0x46d00004, 0x00000000, 0x00000200, 0x00000004, 0x42100004, 0x00000000, 0x00000200,
++	0x20020004, 0x46d00008, 0x00000000, 0x00000500, 0x04020600, 0xc6e6000c, 0x04020600, 0xc6e6020d,
++	0x2018000c, 0x56f00010, 0x2008000d, 0x46f00012, 0x0014000d, 0x43900011, 0x00000000, 0x00000100,
++	0x00100016, 0x42500010, 0x00140012, 0x43900012, 0x00000000, 0x00000200, 0x00100011, 0x46100011,
++	0x00100012, 0x46100012, 0x00000000, 0x00000200, 0x20080011, 0x46f00013, 0x20080012, 0x46f00018,
++	0x00000000, 0x00000200, 0x00140013, 0x43900013, 0x00140018, 0x43900018, 0x00000000, 0x00000200,
++	0x00130011, 0x42100011, 0x00180012, 0x42100012, 0x00000000, 0x00000200, 0x00150011, 0x42100011,
++	0x00150012, 0x42100012, 0x00000000, 0x00000200, 0x20080011, 0x46f00011, 0x20080012, 0x46f00012,
++	0x00000000, 0x00000200, 0x00140011, 0x43900011, 0x00140012, 0x43900012, 0x00000000, 0x00000200,
++	0x20080012, 0x46d00012, 0x00000000, 0x00000200, 0x00120011, 0x43b00011, 0x00000000, 0x00000200,
++	0x0011000c, 0x4210000c, 0x00000000, 0x00000500, 0x04000619, 0xc7260208, 0x00000000, 0x03000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
++static const struct sweet_kernel k_blend = {
++	.bin = k_blend_bin, .size = sizeof(k_blend_bin),
++	.instrlen = 3, .constlen = 0, .max_reg = 6, .max_half_reg = -1,
++	.double_threadsize = 1, .branchstack = 0,
++	.local = {64, 1, 1}, .localid_regid = 0x0, .wgid_regid = 0xc0, .num_bufs = 2,
++};
++/* k_blend4: generated by tools/ir3asm from tools/gpu-shaders/blend4.asm */
++static const uint32_t k_blend4_bin[96] = {
++	0x00000000, 0x204cc009, 0x00ff00ff, 0x204cc014, 0x00800080, 0x204cc015, 0x000000ff, 0x204cc016,
++	0x200600c0, 0x46d00004, 0x00000000, 0x00000200, 0x00000004, 0x42100004, 0x00000000, 0x00000200,
++	0x20040004, 0x46d00008, 0x20020004, 0x46d00005, 0x00000000, 0x00000500, 0x05023600, 0xc6e6000c,
++	0x05023600, 0xc6e6021c, 0x2018000c, 0x56f00b20, 0x2008001c, 0x46f00b24, 0x00200016, 0x42580320,
++	0x0014001c, 0x43900b28, 0x00140024, 0x43900b24, 0x00200028, 0x46180b28, 0x00200024, 0x46180b24,
++	0x20080028, 0x46f00b2c, 0x20080024, 0x46f00b30, 0x0014002c, 0x43900b2c, 0x00140030, 0x43900b30,
++	0x002c0028, 0x42180b28, 0x00300024, 0x42180b24, 0x00150028, 0x42100b28, 0x00150024, 0x42100b24,
++	0x20080028, 0x46f00b28, 0x20080024, 0x46f00b24, 0x00140028, 0x43900b28, 0x00140024, 0x43900b24,
++	0x20080024, 0x46d00b24, 0x00240028, 0x43b80b28, 0x0028000c, 0x42180b0c, 0x00000000, 0x00000500,
++	0x05003619, 0xc7260208, 0x00000000, 0x03000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
++static const struct sweet_kernel k_blend4 = {
++	.bin = k_blend4_bin, .size = sizeof(k_blend4_bin),
++	.instrlen = 3, .constlen = 0, .max_reg = 12, .max_half_reg = -1,
++	.double_threadsize = 0, .branchstack = 0,
++	.local = {64, 1, 1}, .localid_regid = 0x0, .wgid_regid = 0xc0, .num_bufs = 2,
++};
++/* k_sample: generated by tools/ir3asm from tools/gpu-shaders/sample.asm */
++static const uint32_t k_sample_bin[160] = {
++	0x00000000, 0x202cc028, 0x00000001, 0x202cc029, 0x00000002, 0x202cc02a, 0x00000003, 0x202cc02b,
++	0x00000004, 0x202cc02c, 0x00000005, 0x202cc02d, 0x00000006, 0x202cc02e, 0x00000007, 0x202cc02f,
++	0x00000008, 0x202cc030, 0x00000009, 0x202cc031, 0x0000000a, 0x202cc032, 0x0000000b, 0x202cc033,
++	0x0000000c, 0x202cc034, 0x0000000d, 0x202cc035, 0x0000000e, 0x202cc036, 0x0000000f, 0x202cc037,
++	0x00000000, 0x204cc009, 0x200600c0, 0x46d00004, 0x00000000, 0x00000200, 0x00000004, 0x42100004,
++	0x003500c1, 0x42100005, 0x00000000, 0x00000100, 0x00320004, 0x42d00004, 0x00000000, 0x00000200,
++	0x00340004, 0x42100004, 0x00000000, 0x00000200, 0x00040005, 0x62198006, 0x00000004, 0x200c400c,
++	0x00000005, 0x200c400d, 0x00000000, 0x00000100, 0x0031000c, 0x4010000c, 0x0031000d, 0x4010000d,
++	0x20020006, 0x46d00008, 0x00000000, 0x00000100, 0x002c0028, 0x63860010, 0x002d0029, 0x63860011,
++	0x00000000, 0x00000200, 0x0010002a, 0x63868010, 0x0011002b, 0x63868011, 0x00000000, 0x00000200,
++	0x00000021, 0xa0c01f14, 0x02200019, 0xa0c01f18, 0x002e0014, 0x50700b14, 0x00000000, 0x00000200,
++	0x00374017, 0x639b001c, 0x00000000, 0x00000200, 0x20140018, 0x638e0b20, 0x00310020, 0x63980b20,
++	0x00300020, 0x40300b20, 0x00000020, 0x2004cb24, 0x00000000, 0x00000200, 0x20080025, 0x46d00025,
++	0x20100026, 0x46d00026, 0x20180027, 0x46d00027, 0x00000000, 0x00000200, 0x00250024, 0x43b00024,
++	0x00270026, 0x43b00026, 0x00000000, 0x00000200, 0x00260024, 0x43b00024, 0x00000000, 0x00000500,
++	0x06000649, 0xc7260008, 0x00000000, 0x03000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
++static const struct sweet_kernel k_sample = {
++	.bin = k_sample_bin, .size = sizeof(k_sample_bin),
++	.instrlen = 4, .constlen = 4, .max_reg = 13, .max_half_reg = -1,
++	.double_threadsize = 0, .branchstack = 0,
++	.local = {64, 1, 1}, .localid_regid = 0x0, .wgid_regid = 0xc0, .num_bufs = 1,
++};
++/* k_sample4: generated by tools/ir3asm from tools/gpu-shaders/sample4.asm */
++static const uint32_t k_sample4_bin[416] = {
++	0x00000000, 0x202cc028, 0x00000001, 0x202cc029, 0x00000002, 0x202cc02a, 0x00000003, 0x202cc02b,
++	0x00000004, 0x202cc02c, 0x00000005, 0x202cc02d, 0x00000006, 0x202cc02e, 0x00000007, 0x202cc02f,
++	0x00000008, 0x202cc030, 0x00000009, 0x202cc031, 0x0000000a, 0x202cc032, 0x0000000b, 0x202cc033,
++	0x0000000c, 0x202cc034, 0x0000000d, 0x202cc035, 0x0000000e, 0x202cc036, 0x0000000f, 0x202cc037,
++	0x00000010, 0x202cc038, 0x00000011, 0x202cc039, 0x00000012, 0x202cc03a, 0x00000013, 0x202cc03b,
++	0x00000014, 0x202cc064, 0x00000015, 0x202cc065, 0x00000016, 0x202cc066, 0x00000017, 0x202cc067,
++	0x00000018, 0x202cc068, 0x00000019, 0x202cc069, 0x0000001a, 0x202cc06a, 0x0000001c, 0x202cc06c,
++	0x0000001d, 0x202cc06d, 0x0000001e, 0x202cc06e, 0x00000020, 0x202cc070, 0x00000021, 0x202cc071,
++	0x00000022, 0x202cc072, 0x00000024, 0x202cc074, 0x00000025, 0x202cc075, 0x00000026, 0x202cc076,
++	0x00000028, 0x202cc07c, 0x00000000, 0x204cc009, 0x200600c0, 0x46d00004, 0x00000000, 0x00000200,
++	0x00000004, 0x42100004, 0x003500c1, 0x42100005, 0x00000000, 0x00000100, 0x00320004, 0x42d00004,
++	0x00000000, 0x00000200, 0x20020004, 0x46d00004, 0x00000000, 0x00000200, 0x00340004, 0x42100006,
++	0x00000000, 0x00000200, 0x00060005, 0x62198007, 0x00000006, 0x200c400c, 0x00000005, 0x200c400d,
++	0x00000038, 0x200c4038, 0x00000039, 0x200c4039, 0x00000000, 0x00000100, 0x20020007, 0x46d00008,
++	0x0031000c, 0x4010000c, 0x0031000d, 0x4010000d, 0x40380031, 0x40100038, 0x00310039, 0x40100039,
++	0x00000000, 0x00000100, 0x002f000c, 0x4010000e, 0x0000000d, 0x2004400f, 0x0000000d, 0x20044011,
++	0x0000000d, 0x20044013, 0x00000000, 0x00000100, 0x002f000e, 0x40100010, 0x00000000, 0x00000200,
++	0x002f0010, 0x40100012, 0x006a0069, 0x63868078, 0x006e006d, 0x63868079, 0x00720071, 0x6386807a,
++	0x00760075, 0x6386807b, 0x002c002a, 0x6386801c, 0x002d002b, 0x6386801d, 0x00000000, 0x00000200,
++	0x001c0028, 0x63860014, 0x001d0029, 0x63860015, 0x001c0028, 0x63870016, 0x001d0029, 0x63870017,
++	0x001c0028, 0x63880018, 0x001d0029, 0x63880019, 0x001c0028, 0x6389001a, 0x001d0029, 0x6389001b,
++	0x0000000c, 0x2004403c, 0x0000000e, 0x2004403d, 0x00000010, 0x2004403e, 0x00000012, 0x2004403f,
++	0x00000000, 0x00000200, 0x00000029, 0xa0c01f40, 0x0000002d, 0xa0c01f44, 0x00000031, 0xa0c01f48,
++	0x00000035, 0xa0c01f4c, 0x02200019, 0xa0c01f50, 0x0220001d, 0xa0c01f54, 0x02200021, 0xa0c01f58,
++	0x02200025, 0xa0c01f5c, 0x0038003c, 0x40100b20, 0x0039003c, 0x639d0b24, 0x003b0020, 0x40500b20,
++	0x003b0024, 0x40500b24, 0x002f0020, 0x40300b20, 0x002f0024, 0x40300b24, 0x00240020, 0x40780b20,
++	0x0078003c, 0x63b40b24, 0x00000000, 0x00000200, 0x002f0024, 0x63be0b24, 0x003b0024, 0x40500b24,
++	0x002f0024, 0x40300b24, 0x00240020, 0x40780b20, 0x0079003c, 0x63b60b24, 0x00000000, 0x00000200,
++	0x002f0024, 0x63be0b24, 0x003b0024, 0x40500b24, 0x002f0024, 0x40300b24, 0x00240020, 0x40780b20,
++	0x007a003c, 0x63b80b24, 0x00000000, 0x00000200, 0x002f0024, 0x63be0b24, 0x003b0024, 0x40500b24,
++	0x002f0024, 0x40300b24, 0x00240020, 0x40780b20, 0x007b003c, 0x63ba0b24, 0x00000000, 0x00000200,
++	0x002f0024, 0x63be0b24, 0x003b0024, 0x40500b24, 0x002f0024, 0x40300b24, 0x00240020, 0x40780b20,
++	0x00000000, 0x00000200, 0x002f0020, 0x639b8b1c, 0x00640040, 0x50780b40, 0x00640044, 0x40780b44,
++	0x00640048, 0x40780b48, 0x0064004c, 0x40780b4c, 0x00200040, 0x40700b40, 0x00210044, 0x40700b44,
++	0x00220048, 0x40700b48, 0x0023004c, 0x40700b4c, 0x00000000, 0x00000200, 0x001c4043, 0x639b001c,
++	0x001d4047, 0x639b001d, 0x001e404b, 0x639b001e, 0x001f404f, 0x639b001f, 0x00000000, 0x00000200,
++	0x20400050, 0x638e0b50, 0x20440054, 0x638e8b54, 0x20480058, 0x638f0b58, 0x204c005c, 0x638f8b5c,
++	0x00310050, 0x63980b50, 0x00310054, 0x63980b54, 0x00310058, 0x63980b58, 0x0031005c, 0x63980b5c,
++	0x00300050, 0x40300b50, 0x00300054, 0x40300b54, 0x00300058, 0x40300b58, 0x0030005c, 0x40300b5c,
++	0x00000050, 0x2004cb50, 0x00000054, 0x2004cb54, 0x00000058, 0x2004cb58, 0x0000005c, 0x2004cb5c,
++	0x00000000, 0x00000200, 0x20080051, 0x46d00051, 0x20080055, 0x46d00055, 0x20080059, 0x46d00059,
++	0x2008005d, 0x46d0005d, 0x20100052, 0x46d00052, 0x20100056, 0x46d00056, 0x2010005a, 0x46d0005a,
++	0x2010005e, 0x46d0005e, 0x20180053, 0x46d00053, 0x20180057, 0x46d00057, 0x2018005b, 0x46d0005b,
++	0x2018005f, 0x46d0005f, 0x00510050, 0x43b00050, 0x00550054, 0x43b00054, 0x00590058, 0x43b00058,
++	0x005d005c, 0x43b0005c, 0x00530052, 0x43b00052, 0x00570056, 0x43b00056, 0x005b005a, 0x43b0005a,
++	0x005f005e, 0x43b0005e, 0x00000000, 0x00000200, 0x00520050, 0x43b00060, 0x00560054, 0x43b00061,
++	0x005a0058, 0x43b00062, 0x005e005c, 0x43b00063, 0x00000000, 0x00000500, 0x070036c1, 0xc7260008,
++	0x00000000, 0x03000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
++static const struct sweet_kernel k_sample4 = {
++	.bin = k_sample4_bin, .size = sizeof(k_sample4_bin),
++	.instrlen = 12, .constlen = 12, .max_reg = 31, .max_half_reg = -1,
++	.double_threadsize = 0, .branchstack = 0,
++	.local = {64, 1, 1}, .localid_regid = 0x0, .wgid_regid = 0xc0, .num_bufs = 1,
++};
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index a8db4f2..18c2ff6 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@ extern void sweet_sample_start(void);
+ extern void joan_input_init(void);
+ extern void joan_clock_init(void);
+ extern void joan_modem_init(void);     /* iokit/Kernel/arm/JoanModem.cpp */
++extern void sweet_gpu_init(void);      /* bsd/dev/sweet_gpu.c */
+ extern void sweet_usb_probe(void);
+ 
+ #define REG_CAP         0x00
+@@ -741,6 +742,7 @@ sweet_ufs_init(void)
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+ 	joan_clock_init();
+ 	joan_modem_init();       /* Wi-Fi through the modem DSP with joanwifi=N */
++	sweet_gpu_init();        /* Adreno 540 with sweetgpu=N */
+ 	joan_input_init();       /* LG V30: FTM4 touch + PM8998 keys (joan_input.c) */
+ 	sweet_usb_probe();
+ 	return 0;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 68612db..71ab177 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -445,6 +445,97 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+ 	return error;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * Boot-arg sweetenv=NAME:VAR=VAL[,VAR=VAL...] appends VAR=VAL to the
++ * environment of every executable whose file name is NAME, e.g.
++ * sweetenv=backboardd:CA_DISABLE_BACKDROP_CACHE=1 (CoreAnimation knobs
++ * without editing launchd.plist on the phone). Several NAME:... entries
++ * are separated by ';'.
++ */
++static int
++sweet_exec_env(struct image_params *imgp, int ptr_size)
++{
++	static char spec[512];
++	static int state;       /* 0 not parsed, 1 none, 2 set */
++	if (state == 0) {
++		state = PE_parse_boot_argn("sweetenv", spec, sizeof(spec)) && spec[0] ? 2 : 1;
++	}
++	if (state != 2) {
++		return 0;
++	}
++	const char *path = imgp->ip_strings + strlen("executable_path="), *base = path;
++	for (const char *c = path; *c; c++) {
++		if (*c == '/') {
++			base = c + 1;
++		}
++	}
++	const char *entry = spec;
++	for (;;) {
++		size_t n = 0;
++		while (entry[n] && entry[n] != ':' && entry[n] != ';') {
++			n++;
++		}
++		if (entry[n] == ':' && strlen(base) == n && strncmp(base, entry, n) == 0) {
++			break;
++		}
++		while (*entry && *entry != ';') {
++			entry++;
++		}
++		if (*entry == '\0') {
++			return 0;
++		}
++		entry++;
++	}
++	const char *p = strchr(entry, ':') + 1;
++	while (*p && *p != ';') {
++		char var[128];
++		size_t len = 0;
++		while (p[len] && p[len] != ',' && p[len] != ';') {
++			len++;
++		}
++		vnode_t lib = NULLVP;
++		bool skip = false;
++		if (len > 0 && len < sizeof(var)) {
++			memcpy(var, p, len);
++			var[len] = '\0';
++		}
++		/*
++		 * A library that is not there makes dyld refuse to start the process (backboardd:
++		 * no display at all): leave it out instead. The sweetgl dylib comes with a ROOTFIX
++		 * that is left out once the payload would pass what ABL loads (boot 78).
++		 */
++		static const char dyld_insert[] = "DYLD_INSERT_LIBRARIES=";
++		if (len > sizeof(dyld_insert) - 1 && len < sizeof(var) &&
++		    strncmp(var, dyld_insert, sizeof(dyld_insert) - 1) == 0) {
++			if (vnode_lookup(var + sizeof(dyld_insert) - 1, 0, &lib, vfs_context_kernel()) != 0) {
++				printf("SWEET ENV: %s: %s missing, not inserted\n", base, var + sizeof(dyld_insert) - 1);
++				skip = true;
++			} else {
++				vnode_put(lib);
++			}
++		}
++		if (!skip && len > 0 && len < sizeof(var)) {
++			int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(var), UIO_SYSSPACE, TRUE);
++			if (error) {
++				return error;
++			}
++			if (imgp->ip_argspace < ptr_size) {
++				return E2BIG;
++			}
++			imgp->ip_argspace -= ptr_size;
++			imgp->ip_envc++;
++			printf("SWEET ENV: %s += %s\n", base, var);
++		}
++		p += len;
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return 0;
++}
++#endif
++
+ /*
+  * dyld is now passed the executable path as a getenv-like variable
+  * in the same fashion as the stack_guard and malloc_entropy keys.
+@@ -5741,6 +5832,13 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	error = sweet_exec_env(imgp, new_ptr_size);
++	if (error) {
++		goto bad;
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index cb67b4d..aa121aa 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -305,8 +305,33 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 	}
+ }
+ 
++/*
++ * Policy "AMFI" syscalls. dyld asks op 0x5a (amfi_check_dyld_policy_self,
++ * arg -> {u64 in_flags; u64 *out_flags}) which DYLD_* variables to honour;
++ * on failure it honours none, so DYLD_INSERT_LIBRARIES (sweetenv) was
++ * ignored. Allow @paths, path variables, fallback paths, print variables,
++ * failed insertions (a bad dylib must not kill backboardd) and interposing.
++ * Other ops fail as before (no policy).
++ */
++#define SWEET_AMFI_DYLD_FLAGS   0x7bull
++
++static int
++sweet_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	uint64_t a[2], flags = SWEET_AMFI_DYLD_FLAGS;
++
++	if (call != 0x5a) {
++		return ENOPOLICY;
++	}
++	if (copyin(arg, a, sizeof(a)) != 0 || a[1] == 0) {
++		return EFAULT;
++	}
++	return copyout(&flags, (user_addr_t)a[1], sizeof(flags));
++}
++
+ static const struct mac_policy_ops sweet_amfi_mac_ops = {
+ 	.mpo_vnode_check_signature = sweet_amfi_vnode_check_signature,
++	.mpo_policy_syscall = sweet_amfi_syscall,
+ };
+ 
+ /*
+@@ -360,7 +385,7 @@ static struct mac_policy_conf sweet_sandbox_mac_conf = {
+ static mac_policy_handle_t sweet_sandbox_mac_handle;
+ 
+ static struct mac_policy_conf sweet_amfi_mac_conf = {
+-	.mpc_name = "SWEET AMFI",
++	.mpc_name = "AMFI",             /* __mac_syscall("AMFI", ...) finds it by name */
+ 	.mpc_fullname = "SWEET built-in Mobile File Integrity",
+ 	.mpc_ops = &sweet_amfi_mac_ops,
+ };
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e030b1b..f9af333 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -35,6 +35,7 @@
+  * the first swap on (it still reaches the persistent log; panics draw).
+  */
+ #include "SweetSurface.h"
++#include "../../../bsd/dev/sweet_gpu.h"
+ 
+ /* bsd/dev/joan_blit.c */
+ extern "C" int joan_blit_setup(unsigned char *pix, unsigned rb, unsigned pw, unsigned ph, int sw, int sh);
+@@ -42,6 +43,8 @@ extern "C" int joan_blit(const unsigned char *src, unsigned bpr, int lx, int ly,
+ extern "C" void joan_blit_invalidate(void);
+ extern "C" void joan_set_brightness(unsigned level);
+ extern "C" void joan_panel_level(void);
++extern "C" uint32_t joan_brightness_mul(void);
++extern "C" int joan_gpu_frames;
+ extern "C" int joan_display_off;        /* joan_input.c polls slower while set */
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+@@ -122,6 +125,7 @@ public:
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
++	uint32_t      fShownID;       /* swaps up to here are on the panel (or dropped): their surfaces are free */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -129,10 +133,15 @@ public:
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	bool gpuPresent(SweetSurface *s);
++	IOReturn swapWait(uint32_t id, bool block);
++	void redraw(void);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++static AppleCLCD *joan_fb;       /* the one display, for AppleARMBacklight */
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -231,6 +240,9 @@ AppleARMBacklight::apply(uint32_t level)
+ 	}
+ 	bool ok = true;
+ 	joan_set_brightness(level);
++	if (joan_fb != NULL) {
++		joan_fb->redraw();
++	}
+ 	if (!fKnown) {
+ 		joan_panel_level();             /* the panel itself to full light, once */
+ 	}
+@@ -338,6 +350,7 @@ AppleCLCD::start(IOService *provider)
+ 	if (!native && !joan_blit_setup((unsigned char *)fPixels, fRowBytes, fWidth, fHeight, (int)fLogicalW, (int)fLogicalH)) {
+ 		IOLog("SWEET FB: no full-screen scaling\n");
+ 	}
++	joan_fb = this;
+ 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+ 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+ 		IOLog("SWEET FB: no vsync timer\n");
+@@ -412,9 +425,23 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+ 		fb->present(rec);
++		IOLockLock(fb->fLock);
++		uint32_t shown;
++		memcpy(&shown, rec + 0x50, 4);
++		if ((int32_t)(shown - fb->fShownID) > 0) {
++			fb->fShownID = shown;
++		}
++		IOLockWakeup(fb->fLock, &fb->fShownID, false);
++		IOLockUnlock(fb->fLock);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	uint32_t wait = SWEET_FB_VSYNC_US;
++	if (joan_gpu_frames) {          /* 60 ticks a second: without the time the copy took */
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
++		wait = ns / 1000 < SWEET_FB_VSYNC_US - 1000 ? SWEET_FB_VSYNC_US - (uint32_t)(ns / 1000) : 1000;
++	}
++	sender->setTimeoutUS(wait);
+ }
+ 
+ void
+@@ -466,6 +493,178 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ }
+ 
++/*
++ * Frames by the GPU (sweetgpu=8, joangpucopy=1): one textured quad scales the 1179x2556 surface to the
++ * 1440x2880 panel memory, bilinear, times the brightness. Mapping and cache rules as ios-taimen 0236/0249.
++ * Any failure falls back to the CPU scaler (joan_blit).
++ */
++static int joan_gpucopy = -1;
++static uint64_t joan_scan_gva;
++static struct {
++	SweetSurface *s;
++	uint64_t va;
++	uint32_t seed;
++	bool cleaned;
++} joan_gmap[4];
++static unsigned joan_gmap_next;
++
++static int
++joan_gpu_map(SweetSurface *s)
++{
++	for (int i = 0; i < 4; i++) {
++		if (joan_gmap[i].s == s) {
++			return i;
++		}
++	}
++	IOMemoryDescriptor *md = s->memory;
++	uint64_t size = md != NULL ? md->getLength() : 0;
++	if (size == 0 || (size & PAGE_MASK) || md->prepare() != kIOReturnSuccess) {
++		return -1;
++	}
++	uint32_t npages = (uint32_t)(size / PAGE_SIZE);
++	uint64_t *pa = (uint64_t *)IOMallocData(npages * sizeof(uint64_t));
++	bool ok = pa != NULL;
++	for (uint32_t p = 0; ok && p < npages; p++) {
++		IOByteCount seg = 0;
++		pa[p] = md->getPhysicalSegment((IOByteCount)p * PAGE_SIZE, &seg, kIOMemoryMapperNone);
++		ok = pa[p] != 0 && (pa[p] & PAGE_MASK) == 0 && seg >= PAGE_SIZE;
++	}
++	uint64_t va = ok ? sweet_gpu_vm_map(pa, npages, true) : 0;
++	if (pa != NULL) {
++		IOFreeData(pa, npages * sizeof(uint64_t));
++	}
++	if (va == 0) {
++		md->complete();
++		return -1;
++	}
++	int i = (int)(joan_gmap_next++ % 4);
++	if (joan_gmap[i].s != NULL) {
++		sweet_gpu_vm_unmap(joan_gmap[i].va);
++		joan_gmap[i].s->memory->complete();
++		joan_gmap[i].s->release();
++	}
++	s->retain();
++	joan_gmap[i].s = s;
++	joan_gmap[i].va = va;
++	joan_gmap[i].cleaned = false;
++	return i;
++}
++
++/* u / 65536 as float bits (no FP code in the kernel): u > 0 */
++static uint32_t
++joan_f16(uint32_t u)
++{
++	int e = 31 - __builtin_clz(u);
++	uint32_t m = e >= 23 ? u >> (e - 23) : u << (23 - e);
++	return ((uint32_t)(e - 16 + 127) << 23) | (m & 0x7fffff);
++}
++
++bool
++AppleCLCD::gpuPresent(SweetSurface *s)
++{
++	if (joan_gpucopy < 0) {
++		int on = 0;
++		(void)PE_parse_boot_argn("joangpucopy", &on, sizeof(on));
++		joan_gpucopy = on ? 1 : 0;
++	}
++	if (joan_gpucopy != 1 || !sweet_gpu_ready() || s->width != fLogicalW || s->height != fLogicalH ||
++	    s->bytesPerElement != 4 || (s->offset & 63) || (s->bytesPerRow & 63) || (fRowBytes & 63) || (fPhys & 63)) {
++		return false;
++	}
++	if (joan_scan_gva == 0) {
++		uint32_t np = (uint32_t)(round_page((uint64_t)fRowBytes * fHeight) / PAGE_SIZE);
++		uint64_t *pa = (uint64_t *)IOMallocData(np * sizeof(uint64_t));
++		for (uint32_t p = 0; pa != NULL && p < np; p++) {
++			pa[p] = trunc_page(fPhys) + (uint64_t)p * PAGE_SIZE;
++		}
++		joan_scan_gva = pa != NULL ? sweet_gpu_vm_map(pa, np, false) : 0;
++		if (pa != NULL) {
++			IOFreeData(pa, np * sizeof(uint64_t));
++		}
++		IOLog("JOAN GPU COPY: panel memory -> GPU VA 0x%llx\n", joan_scan_gva);
++		if (joan_scan_gva == 0) {
++			joan_gpucopy = 0;
++			return false;
++		}
++	}
++	int g = joan_gpu_map(s);
++	if (g < 0) {
++		return false;
++	}
++	uint32_t seed = sweet_surface_seed_value(s);
++	bool clean = joan_gmap[g].cleaned && joan_gmap[g].seed == seed;
++	uint32_t c = joan_f16(MIN(joan_brightness_mul(), 256u) << 8);
++	struct sweet_gpu_quad q = {
++		.src_va = joan_gmap[g].va + s->offset, .dst_va = joan_scan_gva + (fPhys & PAGE_MASK),
++		.src_w = s->width, .src_h = s->height, .src_pitch = s->bytesPerRow,
++		.dst_w = fWidth, .dst_h = fHeight, .dst_pitch = fRowBytes,
++		.x0 = 0, .y0 = 0, .w = fWidth, .h = fHeight,
++		.m = {joan_f16((uint32_t)(((uint64_t)s->width << 16) / fWidth)), 0, 0,
++		    joan_f16((uint32_t)(((uint64_t)s->height << 16) / fHeight)), 0, 0},
++		.flags = SWEET_GPU_QUAD_COPY | (clean ? SWEET_GPU_QUAD_SRC_CLEAN : 0u),
++		.color = {c, c, c, 0x3f800000u},
++		.src_fmt = SWEET_GPU_FMT_RGBA8,
++		.src_swiz = 0x688,
++	};
++	uint64_t t0 = mach_absolute_time();
++	int r = sweet_gpu_quad(&q);
++	static unsigned copies, fails;
++	if (r != 0) {
++		if (fails++ < 10) {
++			IOLog("JOAN GPU COPY: quad -> %d, CPU copy instead\n", r);
++		}
++		return false;
++	}
++	joan_gmap[g].seed = seed;
++	joan_gmap[g].cleaned = true;
++	joan_gpu_frames = 1;
++	if (copies++ % 600 == 0) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		IOLog("JOAN GPU COPY: frame %u by the GPU in %llu us\n", copies, ns / 1000);
++	}
++	return true;
++}
++
++/* The brightness changed: the last frame again. */
++void
++AppleCLCD::redraw(void)
++{
++	IOLockLock(fLock);
++	if (joan_gpu_frames && !fPowerOff && get32(fPending, 0x104) != 0) {
++		fDirty = true;
++	}
++	IOLockUnlock(fLock);
++}
++
++/*
++ * SwapWait (selector 6: swap id, flags, timeout), ios-taimen 0249: done once that swap's surface, or a later
++ * one, has been copied; before, CA drew into surfaces still being read. Flag bit 31: do not block.
++ */
++IOReturn
++AppleCLCD::swapWait(uint32_t id, bool block)
++{
++	if (!joan_gpu_frames) {
++		return kIOReturnSuccess;
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
++	IOReturn ret = kIOReturnSuccess;
++	IOLockLock(fLock);
++	while ((int32_t)(id - fShownID) > 0 && (int32_t)(fSwapID - id) >= 0 && !fPowerOff) {
++		if (!block) {
++			ret = kIOReturnBusy;
++			break;
++		}
++		if (IOLockSleepDeadline(fLock, &fShownID, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++			ret = kIOReturnTimeout;
++			break;
++		}
++	}
++	IOLockUnlock(fLock);
++	return ret;
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+@@ -505,6 +704,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
++		if (layer == 0 && sx <= 0 && sy <= 0 && dx <= 0 && dy <= 0 && gpuPresent(s)) {
++			s->release();
++			continue;
++		}
++		if (joan_gpu_frames) {          /* the GPU drew the panel until now: everything again */
++			joan_gpu_frames = 0;
++			joan_blit_invalidate();
++		}
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+@@ -701,12 +908,18 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 				joan_blit_invalidate();
+ 				joan_display_off = off;
++				IOLockWakeup(fFB->fLock, &fFB->fShownID, false);
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
++		if (args->scalarInputCount >= 1) {
++			bool block = args->scalarInputCount < 2 || !(args->scalarInput[1] & 0x80000000ull);
++			ret = fFB->swapWait((uint32_t)args->scalarInput[0], block);
++		}
++		break;
+ 	default:
+ 		break;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+new file mode 100644
+index 0000000..8999b20
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -0,0 +1,878 @@
++/*
++ * SweetGPU: user client for the Adreno 530 (bsd/dev/sweet_gpu.c, kernel API
++ * in bsd/dev/sweet_gpu.h; GPU up with boot-arg sweetgpu=8).
++ *
++ * Selectors:
++ *   0 map user memory   in: address, length[, flags: bit 0 read-only (quad
++ *                       source only)]   out: GPU VA of address
++ *   1 map IOSurface     in: surface id        out: GPU VA, allocation size
++ *   2 unmap             in: GPU VA returned by 0 or 1
++ *   3 quad              in: struct sweet_gpu_quad (both images inside this
++ *                       client's mappings), runs synchronously
++ * Mappings wire the memory (user pages / surface) until unmapped or the
++ * client closes. For selectors 0-3 user space never supplies GPU commands
++ * or physical addresses: the kernel builds the command stream and checks
++ * every range.
++ *
++ * Buffer objects and command streams, for a user-space driver (Mesa
++ * freedreno through tools/sweetgl's msm emulation):
++ *   10 bo new           in: size              out: handle, GPU VA, address
++ *                       (zeroed wired memory, cached in the caller,
++ *                       uncached for the GPU)
++ *   11 bo free          in: handle (waits for the last submit using it)
++ *   12 bo import        in: IOSurface id      out: handle, GPU VA, size
++ *                       (the surface's pages)
++ *   13 submit           struct in: struct sweet_gpu_submit + ibs[nr_ibs] +
++ *                       u32 handles[nr_bos] (every bo the IBs touch)
++ *                       out: sequence number
++ *   14 wait             in: sequence number, timeout ms (0: poll)
++ *   15 info             out: chip id, GMEM size, GMEM base, max Hz, 0
++ *   16 bo cpu prep      in: handle (after its last submit completed: drops
++ *                       the CPU's cached lines, so the CPU sees GPU writes)
++ * The CPU cache is cleaned and invalidated over every bo a submit lists.
++ * The GPU executes these streams as they are, with access to every GPU VA
++ * mapping (one address space): a client can read and write other clients'
++ * GPU memory. Acceptable on this single-user bring-up device only.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#define ARM64_BOARD_CONFIG_TAIMEN 1   /* see sweet_gpu.c */
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include "SweetSurface.h"
++#include <sys/errno.h>
++#include "../../../bsd/dev/sweet_gpu.h"
++
++extern "C" void proc_selfname(char *buf, int size);
++
++#define SWEET_GPU_MAX_MAPS      128
++#define SWEET_GPU_MAX_MAP_BYTES (64ull << 20)
++#define SWEET_GPU_MAX_BOS       16384u
++#define SWEET_GPU_MAX_BO_BYTES  (256ull << 20)
++#define SWEET_GPU_CLIENT_BYTES  (768ull << 20)     /* own buffers per client */
++
++extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern "C" boolean_t pmap_is_modified(ppnum_t pn);
++extern "C" void pmap_clear_modify(ppnum_t pn);
++extern "C" boolean_t pmap_valid_page(ppnum_t pn);
++
++/*
++ * Push out the CPU's writes to page pa if any landed since the last call:
++ * the pmap's modified bit is set by the first user write after
++ * pmap_clear_modify (write-protect + fast fault). Cleared before the flush,
++ * so a write racing with it is caught next time. Kernel (physmap) writes do
++ * not set it: bos are flushed whole when created or imported.
++ * ponytail: also tells the VM the page is clean; fine while bos are wired.
++ */
++static bool
++flush_if_written(uint64_t pa)
++{
++	ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
++	if (!pmap_valid_page(pn)) {             /* not managed: no modified bit, always */
++		flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++		return true;
++	} else if (pmap_is_modified(pn)) {
++		pmap_clear_modify(pn);
++		flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++		return true;
++	}
++	return false;
++}
++
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++/*
++ * taimengpuheap=MB (default 0: off). Mesa's own buffers (bo new) come from
++ * the top of the upper DDR bank, above XNU's RAM (TAIMEN_MEM), mapped
++ * write-combined into the client: no cache maintenance or modified-bit
++ * tracking at submit or cpu prep. Boots 69-72: ~7 ms of kernel time per
++ * submit, mostly cleaning and write-protecting the pages Mesa wrote
++ * (FlushPoC_DcacheRegion, pmap_clear_modify). The pages are not managed by
++ * the VM, so a write-combined mapping leaves the physmap alone (managed
++ * pages froze boot 0150a). First fit over a byte map; a bo that does not
++ * fit gets wired kernel memory as before.
++ */
++#include <pexpert/pexpert.h>
++extern "C" unsigned long gPhysBase, gPhysSize;
++#define TAIMEN_HEAP_END 0xf0000000ULL   /* V30: RAM below XNU's 0x100000000 that nothing uses (System RAM b1900000-) */
++static uint64_t gHeapBase;              /* 0: no heap */
++static uint32_t gHeapPages, gHeapRover;
++static uint8_t *gHeapMap;               /* a byte per page, 1: used */
++static IOLock *gHeapLock;
++
++static void
++heap_init(void)
++{
++	uint32_t mb = 0;
++	(void)PE_parse_boot_argn("taimengpuheap", &mb, sizeof(mb));
++	if (mb == 0) {
++		return;
++	}
++	uint64_t size = (uint64_t)mb << 20;
++	uint64_t base = (TAIMEN_HEAP_END - size) & ~((2ULL << 20) - 1);
++	if (mb > 768 || TAIMEN_HEAP_END > (uint64_t)gPhysBase) {
++		printf("SWEET GPU: heap of %u MB at 0x%llx overlaps XNU's RAM (to 0x%llx): off\n", mb, base,
++		    (uint64_t)gPhysBase + gPhysSize);
++		return;
++	}
++	gHeapPages = (uint32_t)((TAIMEN_HEAP_END - base) / PAGE_SIZE);
++	gHeapMap = (uint8_t *)IOMallocZeroData(gHeapPages);
++	gHeapLock = IOLockAlloc();
++	if (gHeapMap == NULL || gHeapLock == NULL) {
++		return;
++	}
++	gHeapBase = base;
++	printf("SWEET GPU: heap %u MB at 0x%llx, write-combined for the clients\n", mb, base);
++}
++
++/* First page of a free run of n heap pages, now used; or -1. */
++static int64_t
++heap_alloc(uint32_t n)
++{
++	if (gHeapBase == 0 || n == 0 || n > gHeapPages) {
++		return -1;
++	}
++	int64_t found = -1;
++	IOLockLock(gHeapLock);
++	for (int pass = 0; pass < 2 && found < 0; pass++) {
++		uint32_t start = pass ? 0 : gHeapRover, end = pass ? gHeapRover : gHeapPages, run = 0;
++		for (uint32_t p = start; p < end; p++) {
++			run = gHeapMap[p] ? 0 : run + 1;
++			if (run == n) {
++				found = p + 1 - n;
++				break;
++			}
++		}
++	}
++	if (found >= 0) {
++		memset(gHeapMap + found, 1, n);
++		gHeapRover = (uint32_t)found + n < gHeapPages ? (uint32_t)found + n : 0;
++	}
++	IOLockUnlock(gHeapLock);
++	return found;
++}
++
++static void
++heap_free(uint32_t first, uint32_t n)
++{
++	IOLockLock(gHeapLock);
++	memset(gHeapMap + first, 0, n);
++	IOLockUnlock(gHeapLock);
++}
++#endif
++
++struct sweet_gpu_submit {
++	uint32_t nr_ibs, nr_bos;
++};
++
++static IOBufferMemoryDescriptor *gFencePage;
++
++class SweetGPU : public IOService {
++	OSDeclareDefaultStructors(SweetGPU);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetGPU, IOService);
++
++bool
++SweetGPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	gFencePage = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	if (gFencePage != NULL) {
++		IOByteCount seg = 0;
++		uint64_t pa = gFencePage->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++		bzero(gFencePage->getBytesNoCopy(), page_size);
++		flush_dcache64((addr64_t)pa, (unsigned)page_size, TRUE);
++		sweet_gpu_set_fence_page((uintptr_t)gFencePage->getBytesNoCopy(), pa);
++	}
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	heap_init();
++#endif
++	setProperty(kIOUserClientClassKey, "SweetGPUUserClient");
++	registerService();
++	IOLog("SWEET GPU: SweetGPU registered\n");
++	return true;
++}
++
++struct sweet_gpu_map {
++	uint64_t gva;                   /* GPU VA of the first page */
++	uint64_t start, len;            /* GPU VA range the client may use */
++	IOMemoryDescriptor *md;         /* prepared (wired) */
++	SweetSurface *surface;          /* retained, for surface mappings */
++};
++
++struct sweet_gpu_bo {
++	uint64_t iova, size;
++	IOMemoryDescriptor *md;         /* own buffer or a surface's memory; wired */
++	IOMemoryMap *umap;              /* own buffers: the client's mapping */
++	SweetSurface *surface;          /* imports */
++	uint64_t *pa;                   /* pages, for cache maintenance */
++	uint32_t npages;
++	uint32_t last_seq;              /* last submit listing it */
++	bool used;                      /* listed in a submit at least once */
++	bool wc;                        /* heap memory, write-combined: no cache maintenance */
++	uint32_t seed;                  /* imports: the surface seed at the last full flush */
++	uint32_t heap_first;            /* wc: its first heap page */
++};
++
++class SweetGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetGPUUserClient);
++
++	task_t fTask;
++	IOLock *fLock;
++	struct sweet_gpu_map fMaps[SWEET_GPU_MAX_MAPS];
++	struct sweet_gpu_bo *fBos;
++	uint32_t fBoCap;
++	uint64_t fBoBytes;
++
++	IOReturn mapDescriptor(IOMemoryDescriptor *md, uint64_t offset, uint64_t len,
++	    SweetSurface *surface, bool readonly, uint64_t *gvaOut);
++	void unmapSlot(unsigned i);
++	bool owns(uint64_t va, uint64_t len);
++	struct sweet_gpu_bo *newBo(uint32_t *handle);
++	struct sweet_gpu_bo *bo(uint64_t handle);
++	void freeBo(struct sweet_gpu_bo *b);
++	IOReturn boNew(uint64_t size, uint64_t *out);
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	IOReturn boNewHeap(struct sweet_gpu_bo *b, uint32_t handle, uint64_t size, uint32_t first, uint64_t *out);
++#endif
++	IOReturn boImport(uint32_t id, uint64_t *out);
++	IOReturn submit(const void *in, size_t len, uint64_t *seq);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	void free() APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetGPUUserClient, IOUserClient);
++
++bool
++SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	bzero(fMaps, sizeof(fMaps));
++	fLock = IOLockAlloc();
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("SWEET GPU: user client opened by %s\n", name);
++	return fLock != NULL;
++}
++
++void
++SweetGPUUserClient::free()
++{
++	if (fLock != NULL) {
++		for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
++			unmapSlot(i);
++		}
++		for (uint32_t i = 0; i < fBoCap; i++) {
++			freeBo(&fBos[i]);
++		}
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	if (fBos != NULL) {
++		IOFreeData(fBos, fBoCap * sizeof(fBos[0]));
++		fBos = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++SweetGPUUserClient::clientClose(void)
++{
++	IOLockLock(fLock);
++	for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
++		unmapSlot(i);
++	}
++	for (uint32_t i = 0; i < fBoCap; i++) {
++		freeBo(&fBos[i]);
++	}
++	IOLockUnlock(fLock);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++/* Lock held (or the client is being freed). */
++void
++SweetGPUUserClient::unmapSlot(unsigned i)
++{
++	struct sweet_gpu_map *m = &fMaps[i];
++	if (m->md == NULL) {
++		return;
++	}
++	sweet_gpu_vm_unmap(m->gva);
++	m->md->complete();
++	m->md->release();
++	OSSafeReleaseNULL(m->surface);
++	bzero(m, sizeof(*m));
++}
++
++/* Lock held. */
++bool
++SweetGPUUserClient::owns(uint64_t va, uint64_t len)
++{
++	for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
++		const struct sweet_gpu_map *m = &fMaps[i];
++		if (m->md != NULL && va >= m->start && len <= m->len && va - m->start <= m->len - len) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/*
++ * Lock held. Wire md (takes over the caller's reference on success), map
++ * its pages, record [gva + offset, + len) as usable.
++ */
++IOReturn
++SweetGPUUserClient::mapDescriptor(IOMemoryDescriptor *md, uint64_t offset, uint64_t len,
++    SweetSurface *surface, bool readonly, uint64_t *gvaOut)
++{
++	unsigned slot = SWEET_GPU_MAX_MAPS;
++	for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS && slot == SWEET_GPU_MAX_MAPS; i++) {
++		if (fMaps[i].md == NULL) {
++			slot = i;
++		}
++	}
++	uint64_t size = md->getLength();
++	if (slot == SWEET_GPU_MAX_MAPS || size == 0 || size > SWEET_GPU_MAX_MAP_BYTES || (size & PAGE_MASK)) {
++		return kIOReturnNoResources;
++	}
++	if (md->prepare(readonly ? kIODirectionOut : kIODirectionInOut) != kIOReturnSuccess) {
++		return kIOReturnVMError;
++	}
++	uint32_t npages = (uint32_t)(size / PAGE_SIZE);
++	uint64_t *pa = (uint64_t *)IOMallocData(npages * sizeof(uint64_t));
++	bool ok = pa != NULL;
++	for (uint32_t p = 0; ok && p < npages; p++) {
++		IOByteCount seg = 0;
++		pa[p] = md->getPhysicalSegment((IOByteCount)p * PAGE_SIZE, &seg, kIOMemoryMapperNone);
++		ok = pa[p] != 0 && (pa[p] & PAGE_MASK) == 0 && seg >= PAGE_SIZE;
++	}
++	uint64_t gva = ok ? sweet_gpu_vm_map(pa, npages, readonly) : 0;
++	if (pa != NULL) {
++		IOFreeData(pa, npages * sizeof(uint64_t));
++	}
++	if (gva == 0) {
++		md->complete();
++		return kIOReturnNoMemory;
++	}
++	fMaps[slot].gva = gva;
++	fMaps[slot].start = gva + offset;
++	fMaps[slot].len = len;
++	fMaps[slot].md = md;
++	fMaps[slot].surface = surface;
++	*gvaOut = gva + offset;
++	return kIOReturnSuccess;
++}
++
++/* Lock held: a free slot (the table grows by doubling), or NULL. */
++struct sweet_gpu_bo *
++SweetGPUUserClient::newBo(uint32_t *handle)
++{
++	for (uint32_t i = 0; i < fBoCap; i++) {
++		if (fBos[i].md == NULL) {
++			*handle = i + 1;
++			return &fBos[i];
++		}
++	}
++	uint32_t cap = fBoCap ? fBoCap * 2 : 256;
++	if (cap > SWEET_GPU_MAX_BOS) {
++		return NULL;
++	}
++	struct sweet_gpu_bo *n = (struct sweet_gpu_bo *)IOMallocZeroData(cap * sizeof(n[0]));
++	if (n == NULL) {
++		return NULL;
++	}
++	if (fBos != NULL) {
++		memcpy(n, fBos, fBoCap * sizeof(n[0]));
++		IOFreeData(fBos, fBoCap * sizeof(fBos[0]));
++	}
++	fBos = n;
++	*handle = fBoCap + 1;
++	fBoCap = cap;
++	return &fBos[*handle - 1];
++}
++
++/* Lock held: the bo for a handle, or NULL. */
++struct sweet_gpu_bo *
++SweetGPUUserClient::bo(uint64_t handle)
++{
++	return handle >= 1 && handle <= fBoCap && fBos[handle - 1].md != NULL ? &fBos[handle - 1] : NULL;
++}
++
++/*
++ * Lock held (or the client is being freed). The GPU may still use the
++ * memory: wait for the last submit that listed the bo first (a hung GPU
++ * fails the wait at once; its memory is then left mapped and wired rather
++ * than freed under a GPU that might wake up).
++ */
++void
++SweetGPUUserClient::freeBo(struct sweet_gpu_bo *b)
++{
++	if (b->md == NULL) {
++		return;
++	}
++	if (b->used && sweet_gpu_wait(b->last_seq, 2000) != 0) {
++		printf("SWEET GPU: bo %llx busy at free, leaked\n", b->iova);
++		bzero(b, sizeof(*b));
++		return;
++	}
++	sweet_gpu_vm_unmap(b->iova);
++	OSSafeReleaseNULL(b->umap);
++	IOFreeData(b->pa, b->npages * sizeof(uint64_t));
++	if (b->surface != NULL) {
++		b->md->complete();
++		b->surface->release();
++	} else {
++		fBoBytes -= b->size;
++	}
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	if (b->wc) {
++		heap_free(b->heap_first, b->npages);
++	}
++#endif
++	b->md->release();
++	bzero(b, sizeof(*b));
++}
++
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++/*
++ * Lock held. A new bo in heap pages [first, first + npages) (already marked
++ * used; freed here on failure), zeroed, write-combined for the client.
++ */
++IOReturn
++SweetGPUUserClient::boNewHeap(struct sweet_gpu_bo *b, uint32_t handle, uint64_t size, uint32_t first, uint64_t *out)
++{
++	uint32_t npages = (uint32_t)(size / PAGE_SIZE);
++	uint64_t pa0 = gHeapBase + (uint64_t)first * PAGE_SIZE;
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa0, size, kIODirectionInOut);
++	IOMemoryMap *kmap = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	uint64_t *pa = (uint64_t *)IOMallocData(npages * sizeof(uint64_t));
++	uint64_t gva = 0;
++	IOMemoryMap *umap = NULL;
++	if (kmap != NULL && pa != NULL) {
++		/* plain stores: no DC ZVA on non-cacheable memory */
++		volatile uint64_t *z = (volatile uint64_t *)kmap->getVirtualAddress();
++		for (uint64_t i = 0; i < size / 8; i++) {
++			z[i] = 0;
++		}
++		__builtin_arm_dsb(0xf);
++		for (uint32_t p = 0; p < npages; p++) {
++			pa[p] = pa0 + (uint64_t)p * PAGE_SIZE;
++		}
++		gva = sweet_gpu_vm_map(pa, npages, false);
++		umap = gva ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
++	}
++	OSSafeReleaseNULL(kmap);
++	if (umap == NULL) {
++		if (gva) {
++			sweet_gpu_vm_unmap(gva);
++		}
++		if (pa != NULL) {
++			IOFreeData(pa, npages * sizeof(uint64_t));
++		}
++		OSSafeReleaseNULL(md);
++		heap_free(first, npages);
++		return kIOReturnNoMemory;
++	}
++	*b = (struct sweet_gpu_bo){ .iova = gva, .size = size, .md = md, .umap = umap, .pa = pa, .npages = npages,
++		                    .wc = true, .heap_first = first };
++	fBoBytes += size;
++	out[0] = handle;
++	out[1] = gva;
++	out[2] = umap->getAddress();
++	return kIOReturnSuccess;
++}
++#endif
++
++/* out: handle, GPU VA, user address. */
++IOReturn
++SweetGPUUserClient::boNew(uint64_t size, uint64_t *out)
++{
++	size = round_page_64(size);
++	if (size == 0 || size > SWEET_GPU_MAX_BO_BYTES || fBoBytes + size > SWEET_GPU_CLIENT_BYTES) {
++		return kIOReturnNoMemory;
++	}
++	uint32_t handle;
++	struct sweet_gpu_bo *b = newBo(&handle);
++	if (b == NULL) {
++		return kIOReturnNoResources;
++	}
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++	int64_t first = heap_alloc((uint32_t)(size / PAGE_SIZE));
++	if (first >= 0) {
++		return boNewHeap(b, handle, size, (uint32_t)first, out);
++	}
++#endif
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, size, page_size);
++	if (md == NULL) {
++		return kIOReturnNoMemory;
++	}
++	uint32_t npages = (uint32_t)(size / PAGE_SIZE);
++	uint64_t *pa = (uint64_t *)IOMallocData(npages * sizeof(uint64_t));
++	bool ok = pa != NULL;
++	for (uint32_t p = 0; ok && p < npages; p++) {
++		IOByteCount seg = 0;
++		pa[p] = md->getPhysicalSegment((IOByteCount)p * PAGE_SIZE, &seg, kIOMemoryMapperNone);
++		ok = pa[p] != 0 && (pa[p] & PAGE_MASK) == 0 && seg >= PAGE_SIZE;
++		if (ok) {
++			/* zeroed through the cached kernel alias: push it out, drop the lines */
++			flush_dcache64((addr64_t)pa[p], PAGE_SIZE, TRUE);
++		}
++	}
++	uint64_t gva = ok ? sweet_gpu_vm_map(pa, npages, false) : 0;
++	/*
++	 * Cached in the caller like everywhere else: a write-combined user
++	 * mapping of managed pages makes the pmap rewrite their physmap PTEs
++	 * (froze boot 0150a). Cache maintenance at submit and cpu prep instead.
++	 */
++	IOMemoryMap *umap = gva ? md->createMappingInTask(fTask, 0, kIOMapAnywhere) : NULL;
++	if (umap == NULL) {
++		if (gva) {
++			sweet_gpu_vm_unmap(gva);
++		}
++		if (pa != NULL) {
++			IOFreeData(pa, npages * sizeof(uint64_t));
++		}
++		md->release();
++		return kIOReturnNoMemory;
++	}
++	*b = (struct sweet_gpu_bo){ .iova = gva, .size = size, .md = md, .umap = umap, .pa = pa, .npages = npages };
++	fBoBytes += size;
++	out[0] = handle;
++	out[1] = gva;
++	out[2] = umap->getAddress();
++	return kIOReturnSuccess;
++}
++
++/* out: handle, GPU VA, size. */
++IOReturn
++SweetGPUUserClient::boImport(uint32_t id, uint64_t *out)
++{
++	SweetSurface *s = sweet_surface_copy(id);
++	if (s == NULL || s->memory == NULL) {
++		OSSafeReleaseNULL(s);
++		return kIOReturnNotFound;
++	}
++	IOMemoryDescriptor *md = s->memory;
++	uint64_t size = md->getLength();
++	uint32_t handle;
++	struct sweet_gpu_bo *b = (size && !(size & PAGE_MASK) && size <= SWEET_GPU_MAX_BO_BYTES) ? newBo(&handle) : NULL;
++	if (b == NULL || md->prepare() != kIOReturnSuccess) {
++		s->release();
++		return b == NULL ? kIOReturnNoResources : kIOReturnVMError;
++	}
++	uint32_t npages = (uint32_t)(size / PAGE_SIZE);
++	uint64_t *pa = (uint64_t *)IOMallocData(npages * sizeof(uint64_t));
++	bool ok = pa != NULL;
++	for (uint32_t p = 0; ok && p < npages; p++) {
++		IOByteCount seg = 0;
++		pa[p] = md->getPhysicalSegment((IOByteCount)p * PAGE_SIZE, &seg, kIOMemoryMapperNone);
++		ok = pa[p] != 0 && (pa[p] & PAGE_MASK) == 0 && seg >= PAGE_SIZE;
++		if (ok) {
++			/* lines left by the zero-fill or earlier CPU use; submits flush only written pages */
++			if (pmap_valid_page((ppnum_t)(pa[p] >> PAGE_SHIFT))) {
++				pmap_clear_modify((ppnum_t)(pa[p] >> PAGE_SHIFT));
++			}
++			flush_dcache64((addr64_t)pa[p], PAGE_SIZE, TRUE);
++		}
++	}
++	uint64_t gva = ok ? sweet_gpu_vm_map(pa, npages, false) : 0;
++	if (gva == 0) {
++		if (pa != NULL) {
++			IOFreeData(pa, npages * sizeof(uint64_t));
++		}
++		md->complete();
++		s->release();
++		return kIOReturnNoMemory;
++	}
++	md->retain();
++	*b = (struct sweet_gpu_bo){ .iova = gva, .size = size, .md = md, .surface = s, .pa = pa, .npages = npages,
++		                    .seed = sweet_surface_seed_value(s) };
++	out[0] = handle;
++	out[1] = gva;
++	out[2] = size;
++	return kIOReturnSuccess;
++}
++
++/*
++ * Where submit time goes, logged every 10 s of submits ("SWEET GPU: ...
++ * submits"): the cache loop (pages checked, pages flushed) against the ring
++ * (and the part of it spent waiting for room behind the GPU).
++ */
++static void
++submitStats(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t ring_wait, uint64_t checked, uint64_t flushed)
++{
++	static uint64_t start, n, cache, ring, wait, pages, dirty;
++	if (start == 0) {
++		start = t0;
++	}
++	n++;
++	cache += t1 - t0;
++	ring += t2 - t1;
++	wait += ring_wait;
++	pages += checked;
++	dirty += flushed;
++	uint64_t span, a, b, c;
++	absolutetime_to_nanoseconds(t2 - start, &span);
++	if (span < 10 * NSEC_PER_SEC) {
++		return;
++	}
++	absolutetime_to_nanoseconds(cache, &a);
++	absolutetime_to_nanoseconds(ring, &b);
++	absolutetime_to_nanoseconds(wait, &c);
++	printf("SWEET GPU: %llu submits in %llu ms: cache %llu ms (%llu pages checked, %llu flushed), ring %llu ms "
++	    "(%llu ms waiting for room)\n", n, span / 1000000, a / 1000000, pages, dirty, b / 1000000, c / 1000000);
++	start = n = cache = ring = wait = pages = dirty = 0;
++}
++
++/* Lock held. in: struct sweet_gpu_submit, ibs, handles. */
++IOReturn
++SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
++{
++	struct sweet_gpu_submit h;
++	if (len < sizeof(h)) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(&h, in, sizeof(h));
++	if (h.nr_ibs == 0 || h.nr_ibs > SWEET_GPU_MAX_IBS || h.nr_bos > SWEET_GPU_MAX_BOS ||
++	    len != sizeof(h) + h.nr_ibs * sizeof(struct sweet_gpu_ib) + h.nr_bos * sizeof(uint32_t)) {
++		return kIOReturnBadArgument;
++	}
++	const struct sweet_gpu_ib *ib = (const struct sweet_gpu_ib *)((const char *)in + sizeof(h));
++	const uint32_t *handles = (const uint32_t *)(ib + h.nr_ibs);
++	uint64_t t0 = mach_absolute_time(), checked = 0, flushed = 0;
++	for (uint32_t i = 0; i < h.nr_bos; i++) {
++		struct sweet_gpu_bo *b = bo(handles[i]);
++		if (b == NULL) {
++			return kIOReturnBadArgument;
++		}
++		/*
++		 * CPU-cached: its CPU writes to memory, no stale lines over GPU
++		 * writes. Only pages written since the last submit: flushing every
++		 * page of every listed bo was ~1/4 of backboardd's CPU (0182g).
++		 * Heap bos (write-combined) need none.
++		 */
++		if (b->surface != NULL && !b->surface->clientMemory) {
++			/*
++			 * Surface buffers have a writable kernel mapping: their modified
++			 * bit never clears, every page looked written (boot 74: all ~3400
++			 * pages of each display surface flushed at every submit, ~4 ms).
++			 * CPU writers lock them; the seed moves at each write unlock.
++			 */
++			uint32_t seed = sweet_surface_seed_value(b->surface);
++			if (seed != b->seed) {
++				for (uint32_t p = 0; p < b->npages; p++) {
++					flush_dcache64((addr64_t)b->pa[p], PAGE_SIZE, TRUE);
++				}
++				b->seed = seed;
++				flushed += b->npages;
++			}
++			checked += b->npages;
++			continue;
++		}
++		for (uint32_t p = 0; !b->wc && p < b->npages; p++) {
++			flushed += flush_if_written(b->pa[p]);
++		}
++		checked += b->wc ? 0 : b->npages;
++	}
++	__builtin_arm_dsb(0xf);         /* this CPU's write-combined stores reach memory first */
++	uint64_t t1 = mach_absolute_time(), wait0 = sweet_gpu_ring_wait;
++	uint32_t seq = 0;
++	int e = sweet_gpu_submit(ib, h.nr_ibs, &seq);
++	submitStats(t0, t1, mach_absolute_time(), sweet_gpu_ring_wait - wait0, checked, flushed);
++	if (e != 0) {
++		return e == EFAULT ? kIOReturnNotPermitted : e == EINVAL ? kIOReturnBadArgument :
++		       e == ETIMEDOUT ? kIOReturnTimeout : kIOReturnNotReady;
++	}
++	for (uint32_t i = 0; i < h.nr_bos; i++) {
++		struct sweet_gpu_bo *b = bo(handles[i]);
++		b->last_seq = seq;
++		b->used = true;
++	}
++	*seqOut = seq;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	if (selector == 14) {           /* wait: without the client lock (other threads submit) */
++		if (args->scalarInputCount != 2) {
++			return kIOReturnBadArgument;
++		}
++		int e = sweet_gpu_wait((uint32_t)args->scalarInput[0], (uint32_t)(args->scalarInput[1] < 60000 ? args->scalarInput[1] : 60000));
++		return e == 0 ? kIOReturnSuccess : e == ETIMEDOUT ? kIOReturnTimeout : kIOReturnNotReady;
++	}
++	if (!sweet_gpu_ready()) {
++		return kIOReturnNotReady;
++	}
++	IOReturn ret = kIOReturnBadArgument;
++	IOLockLock(fLock);
++	switch (selector) {
++	case 10:                /* bo new */
++		if (args->scalarInputCount >= 1 && args->scalarOutputCount >= 3) {
++			ret = boNew(args->scalarInput[0], args->scalarOutput);
++			args->scalarOutputCount = ret == kIOReturnSuccess ? 3 : 0;
++		}
++		break;
++	case 11:                /* bo free */
++		if (args->scalarInputCount == 1) {
++			struct sweet_gpu_bo *b = bo(args->scalarInput[0]);
++			ret = b != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++			if (b != NULL) {
++				freeBo(b);
++			}
++		}
++		break;
++	case 12:                /* bo import */
++		if (args->scalarInputCount == 1 && args->scalarOutputCount >= 3) {
++			ret = boImport((uint32_t)args->scalarInput[0], args->scalarOutput);
++			args->scalarOutputCount = ret == kIOReturnSuccess ? 3 : 0;
++		}
++		break;
++	case 13:                /* submit */
++		if (args->scalarOutputCount >= 1) {
++			uint64_t seq = 0;
++			if (args->structureInputDescriptor != NULL) {
++				IOMemoryDescriptor *d = args->structureInputDescriptor;
++				size_t len = d->getLength();
++				void *buf = len <= (1u << 20) ? IOMallocData(len) : NULL;
++				if (buf == NULL) {
++					ret = kIOReturnNoMemory;
++					break;
++				}
++				ret = d->prepare() == kIOReturnSuccess ? kIOReturnSuccess : kIOReturnVMError;
++				if (ret == kIOReturnSuccess) {
++					ret = d->readBytes(0, buf, len) == len ? submit(buf, len, &seq) : kIOReturnVMError;
++					d->complete();
++				}
++				IOFreeData(buf, len);
++			} else if (args->structureInput != NULL) {
++				ret = submit(args->structureInput, args->structureInputSize, &seq);
++			}
++			args->scalarOutput[0] = seq;
++			args->scalarOutputCount = 1;
++		}
++		break;
++	case 15:                /* info */
++		if (args->scalarOutputCount >= 5) {
++			struct sweet_gpu_info info;
++			sweet_gpu_get_info(&info);
++			args->scalarOutput[0] = info.chip_id;
++			args->scalarOutput[1] = info.gmem_size;
++			args->scalarOutput[2] = info.gmem_base;
++			args->scalarOutput[3] = info.max_freq;
++			args->scalarOutput[4] = 0;      /* fence page no longer mapped: poll with 14 */
++			args->scalarOutputCount = 5;
++			ret = kIOReturnSuccess;
++		}
++		break;
++	case 16:                /* bo cpu prep */
++		if (args->scalarInputCount == 1) {
++			struct sweet_gpu_bo *b = bo(args->scalarInput[0]);
++			ret = b == NULL ? kIOReturnNotFound :
++			    b->used && sweet_gpu_wait(b->last_seq, 0) != 0 ? kIOReturnBusy : kIOReturnSuccess;
++			for (uint32_t p = 0; ret == kIOReturnSuccess && !b->wc && p < b->npages; p++) {
++				flush_dcache64((addr64_t)b->pa[p], PAGE_SIZE, TRUE);
++			}
++		}
++		break;
++
++	case 0:                 /* map user memory */
++		if ((args->scalarInputCount == 2 || args->scalarInputCount == 3) && args->scalarOutputCount >= 1) {
++			uint64_t addr = args->scalarInput[0], len = args->scalarInput[1];
++			bool ro = args->scalarInputCount == 3 && (args->scalarInput[2] & 1);
++			uint64_t base = trunc_page_64(addr), end = round_page_64(addr + len);
++			if (len == 0 || end <= base || end - base > SWEET_GPU_MAX_MAP_BYTES) {
++				break;
++			}
++			IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(base, end - base,
++			    ro ? kIODirectionOut : kIODirectionInOut, fTask);
++			if (md == NULL) {
++				ret = kIOReturnNoMemory;
++				break;
++			}
++			uint64_t gva = 0;
++			ret = mapDescriptor(md, addr - base, len, NULL, ro, &gva);
++			if (ret != kIOReturnSuccess) {
++				md->release();
++				break;
++			}
++			args->scalarOutput[0] = gva;
++			args->scalarOutputCount = 1;
++		}
++		break;
++	case 1:                 /* map IOSurface */
++		if (args->scalarInputCount == 1 && args->scalarOutputCount >= 2) {
++			SweetSurface *s = sweet_surface_copy((uint32_t)args->scalarInput[0]);
++			if (s == NULL || s->memory == NULL) {
++				OSSafeReleaseNULL(s);
++				ret = kIOReturnNotFound;
++				break;
++			}
++			s->memory->retain();
++			uint64_t gva = 0;
++			ret = mapDescriptor(s->memory, 0, s->memory->getLength(), s, false, &gva);
++			if (ret != kIOReturnSuccess) {
++				s->memory->release();
++				s->release();
++				break;
++			}
++			args->scalarOutput[0] = gva;
++			args->scalarOutput[1] = s->allocSize;
++			args->scalarOutputCount = 2;
++		}
++		break;
++	case 2:                 /* unmap */
++		if (args->scalarInputCount == 1) {
++			ret = kIOReturnNotFound;
++			for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
++				if (fMaps[i].md != NULL && fMaps[i].start == args->scalarInput[0]) {
++					unmapSlot(i);
++					ret = kIOReturnSuccess;
++					break;
++				}
++			}
++		}
++		break;
++	case 3:                 /* quad */
++		if (args->structureInputSize == sizeof(struct sweet_gpu_quad) && args->structureInput != NULL) {
++			struct sweet_gpu_quad q;
++			memcpy(&q, args->structureInput, sizeof(q));
++			if (!owns(q.src_va, (uint64_t)q.src_pitch * q.src_h) ||
++			    !owns(q.dst_va, (uint64_t)q.dst_pitch * q.dst_h)) {
++				ret = kIOReturnNotPermitted;
++				break;
++			}
++			int e = sweet_gpu_quad(&q);
++			ret = e == 0 ? kIOReturnSuccess : e == ETIMEDOUT ? kIOReturnTimeout :
++			    e == EFAULT ? kIOReturnNotPermitted : e == ENXIO ? kIOReturnNotReady : kIOReturnBadArgument;
++		}
++		break;
++	default:
++		ret = kIOReturnUnsupported;
++		break;
++	}
++	IOLockUnlock(fLock);
++	return ret;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..1cb1d83 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -12,6 +12,10 @@
+  *   sel 4   lookup by id: scalar [id], struct out = lock result
+  *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
+  *   sel 35  create mach port: scalars [id, options], scalar out [port name]
++ *   sel 6/7 wrap client image/memory: refused (kIOReturnUnsupported)
++ *   IOSurfaceAddress in the create properties: the surface is the
++ *           creator's own memory (CA wraps image bitmaps this way), wired
++ *           while the surface lives; base = page-aligned mapping + offset
+  *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
+  *           (id, options, &seed), 4/5 release (id)
+  *
+@@ -27,6 +31,9 @@
+  */
+ #include "SweetSurface.h"
+ 
++extern "C" void sweet_user_backtrace(const char *tag);   /* osfmk/kern/exception.c */
++#define SWEET_FMT(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
++
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+@@ -64,7 +71,6 @@ enum {
+ #define SWEET_SURFACE_MAX_PROPS         (64u << 10)
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+-#define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -84,6 +90,9 @@ SweetSurface::free()
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
++	if (clientMemory && memory != NULL) {
++		memory->complete();
++	}
+ 	OSSafeReleaseNULL(memory);
+ 	OSSafeReleaseNULL(state);
+ 	OSObject::free();
+@@ -98,7 +107,8 @@ SweetSurface::kernelAddress()
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+-		kernelMap = memory->map(kIOMapWriteCombineCache);
++		/* the surface's own mode: write-combining managed (client) pages froze 0150a */
++		kernelMap = memory->map(mapCache | (readOnly ? kIOMapReadOnly : 0));
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
+@@ -270,12 +280,27 @@ sweet_div_up(uint32_t a, uint32_t b)
+ }
+ 
+ static uint32_t
+-sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
++sweet_row_align(uint64_t row)
+ {
+-	uint64_t row = (uint64_t)sweet_div_up(width, ew) * bpe;
+ 	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
+ }
+ 
++static uint32_t
++sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
++{
++	return sweet_row_align((uint64_t)sweet_div_up(width, ew) * bpe);
++}
++
++/* Row bytes for an explicit value (0: none) as above. */
++static uint32_t
++sweet_rows(uint32_t asked, uint32_t width, uint32_t ew, uint32_t bpe, unsigned int keys)
++{
++	if (asked == 0) {
++		return sweet_row_bytes(width, ew, bpe);
++	}
++	return keys <= 6 ? asked : sweet_row_align(asked);
++}
++
+ /* Geometry from the creation properties (IOSurface.h keys). */
+ static IOReturn
+ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+@@ -294,8 +319,17 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow",
+-	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
++	/*
++	 * Explicit rows are rounded up to the alignment too: the Adreno 5xx
++	 * texture and render target pitch needs 64-byte rows, and CA takes the
++	 * real value from the lock result (SpringBoard asks for 833 px in 3360
++	 * bytes, renders into it on the GPU). Bare geometry requests (6 keys or
++	 * fewer) get them as asked: CoreUI fills its glyph surfaces with the row
++	 * bytes it asked for (sweetgl copies those).
++	 * ponytail: key count tells CoreUI from CA; a creator's backtrace if it stops.
++	 */
++	s->bytesPerRow = sweet_rows(sweet_dict_u32(props, "IOSurfaceBytesPerRow", 0),
++	    s->width, s->elementWidth, s->bytesPerElement, props->getCount());
+ 	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
+ 		return kIOReturnBadArgument;
+ 	}
+@@ -323,8 +357,8 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
+ 				return kIOReturnBadArgument;
+ 			}
+-			p->bytesPerRow = sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
+-			    sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
++			p->bytesPerRow = sweet_rows(sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow", 0),
++			    p->width, p->elementWidth, p->bytesPerElement, props->getCount());
+ 			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
+ 			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
+ 			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
+@@ -430,14 +464,51 @@ OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
+ 
+ static uint64_t sweet_surf_logged;      /* selectors / traps already logged (< 64) */
+ 
++/*
++ * 0305: Safari's pages draw black (boot 135: the page loads, the content area stays black). Every
++ * create by WebKit's processes and MobileSafari is logged (up to 400), and each selector the first
++ * time each of them uses it.
++ */
++static bool
++sweet_surf_webkit(char *name, size_t len)
++{
++	proc_selfname(name, (int)len);
++	return strncmp(name, "com.apple.WebK", 14) == 0 || strncmp(name, "MobileSafari", 12) == 0;
++}
++
++static void
++sweet_surf_log_webkit(const char *what, uint32_t n)
++{
++	static struct { char name[20]; uint64_t seen; } who[8];
++	char name[32];
++	if (!sweet_surf_webkit(name, sizeof(name))) {
++		return;
++	}
++	for (unsigned i = 0; i < 8; i++) {
++		if (who[i].name[0] == 0) {
++			strlcpy(who[i].name, name, sizeof(who[i].name));
++		}
++		if (strncmp(who[i].name, name, sizeof(who[i].name) - 1) == 0) {
++			uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
++			if (bit < 64 && !(who[i].seen & (1ULL << bit))) {
++				who[i].seen |= 1ULL << bit;
++				IOLog("SWEET SURF: webkit %s %s %u\n", name, what, n);
++			}
++			return;
++		}
++	}
++}
++
+ static void
+ sweet_surf_log_once(const char *what, uint32_t n)
+ {
+ 	uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
+ 	if (bit >= 64 || (sweet_surf_logged & (1ULL << bit))) {
++		sweet_surf_log_webkit(what, n);
+ 		return;
+ 	}
+ 	sweet_surf_logged |= 1ULL << bit;
++	sweet_surf_log_webkit(what, n);
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
+ 	IOLog("SWEET SURF: %s %s %u\n", name, what, n);
+@@ -527,7 +598,8 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool
+ 	s->retain();
+ 	ref->surface = s;
+ 	ref->count = 1;
+-	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
++	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache |
++	    (s->readOnly ? kIOMapReadOnly : 0));
+ 	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
+ 	if (ref->data == NULL || ref->state == NULL) {
+ 		ref->release();
+@@ -562,7 +634,12 @@ put64(uint8_t *p, uint32_t off, uint64_t v)
+ 	memcpy(p + off, &v, 8);
+ }
+ 
+-/* IOSurface.framework's lock result (copied to IOSurfaceClient + 0x68). */
++/*
++ * IOSurface.framework's lock result (copied to IOSurfaceClient + 0x68). A plane record
++ * (+0x68 + 0x80 i) as IOSurfaceClientGet*OfPlane read it: width +0, height +4, offset +0xc,
++ * bytes per row +0x10, size +0x14, bytes per element +0x18, element width/height +0x1a/+0x1b
++ * (a byte 1 at +0x54 makes the plane getters answer 0).
++ */
+ static void
+ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ {
+@@ -590,8 +667,8 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 		const struct sweet_surface_plane *pl = &s->planes[i];
+ 		put32(p, 0x00, pl->width);
+ 		put32(p, 0x04, pl->height);
+-		put32(p, 0x08, pl->bytesPerRow);
+ 		put32(p, 0x0c, pl->offset);
++		put32(p, 0x10, pl->bytesPerRow);
+ 		put32(p, 0x14, pl->size);
+ 		memcpy(p + 0x18, &pl->bytesPerElement, 2);
+ 		p[0x1a] = pl->elementWidth;
+@@ -684,7 +761,43 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	}
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = sweet_surface_layout(s, props);
+-	if (ret == kIOReturnSuccess) {
++	OSNumber *address = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
++	if (ret == kIOReturnSuccess && address != NULL) {
++		/* the creator's memory: whole pages from the one holding the address */
++		uint64_t addr = address->unsigned64BitValue(), start = trunc_page_64(addr);
++		/* its rows as they are: no GPU alignment (sweetgl copies unaligned ones) */
++		uint32_t bpr = sweet_dict_u32(props, "IOSurfaceBytesPerRow", 0);
++		if (bpr >= (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
++			s->bytesPerRow = bpr;
++		}
++		uint64_t len = round_page_64((addr - start) + (uint64_t)s->bytesPerRow *
++		    sweet_div_up(s->height, s->elementHeight));
++		bool ok = s->planeCount == 0 && addr != 0 && len <= SWEET_SURFACE_MAX_ALLOC;
++		IOReturn prc = kIOReturnBadArgument, rorc = kIOReturnBadArgument;
++		IOMemoryDescriptor *md = ok ? IOMemoryDescriptor::withAddressRange(start, len, kIODirectionInOut, fTask) : NULL;
++		if (md != NULL && (prc = md->prepare()) != kIOReturnSuccess) {
++			/* CA's image bitmaps are often read-only (decoded/file-backed): wire them for reading */
++			OSSafeReleaseNULL(md);
++			md = IOMemoryDescriptor::withAddressRange(start, len, kIODirectionOut, fTask);
++			if (md != NULL && (rorc = md->prepare()) != kIOReturnSuccess) {
++				OSSafeReleaseNULL(md);
++			}
++			s->readOnly = md != NULL;
++		}
++		if (md == NULL) {
++			IOLog("SWEET SURF: client memory 0x%llx+0x%llx: prepare %#x, read-only %#x\n", addr, len, prc, rorc);
++			ret = kIOReturnVMError;
++		} else {
++			s->memory = md;
++			s->clientMemory = true;
++			s->mapCache = kIOMapDefaultCache;
++			s->offset = (uint32_t)(addr - start);
++			s->allocSize = (uint32_t)len;
++			if (!sweet_surface_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
++		}
++	} else if (ret == kIOReturnSuccess) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+@@ -703,7 +816,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			}
+ 		}
+ 	}
+-	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64) {
++	static unsigned webkit_creates;
++	char wname[32];
++	bool webkit = sweet_surf_webkit(wname, sizeof(wname)) && webkit_creates++ < 400;
++	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64 || webkit) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		sweet_surface_creates_logged++;
+@@ -711,6 +827,28 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+ 		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
+ 	}
++	static unsigned planar_logged;
++	if (ret == kIOReturnSuccess && s->planeCount > 0 && planar_logged < 64) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		planar_logged++;
++		for (uint32_t i = 0; i < s->planeCount; i++) {
++			const struct sweet_surface_plane *pl = &s->planes[i];
++			IOLog("SWEET SURF: %s id %u fmt 0x%x plane %u: %ux%u bpe %u el %ux%u bpr %u offset 0x%x size 0x%x\n",
++			    name, s->id, s->pixelFormat, i, pl->width, pl->height, pl->bytesPerElement,
++			    pl->elementWidth, pl->elementHeight, pl->bytesPerRow, pl->offset, pl->size);
++		}
++	}
++	/* Who asks for formats CoreAnimation's CPU renderer cannot draw into? */
++	static uint32_t odd_logged;
++	if (s->pixelFormat != SWEET_FMT('B', 'G', 'R', 'A') && s->pixelFormat != SWEET_FMT('L', '0', '0', '8') &&
++	    s->pixelFormat != SWEET_FMT('A', '0', '0', '8') && odd_logged < 24) {
++		char tag[64];
++		proc_selfname(tag, sizeof(tag));
++		snprintf(tag + strlen(tag), sizeof(tag) - strlen(tag), " surf %u fmt 0x%x", s->id, s->pixelFormat);
++		odd_logged++;
++		sweet_user_backtrace(tag);
++	}
+ 	props->release();
+ 	if (ret != kIOReturnSuccess) {
+ 		s->release();
+@@ -772,6 +910,12 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		sweet_surf_log_once("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
++	case 6:                 /* wrap client image (CA's GLES renderer, zero-copy bitmaps) */
++	case 7:                 /* wrap client memory */
++		/* Not supported: refuse, the library returns NULL and CA uploads instead.
++		 * Faking success left clients without memory (crash in backboardd, 0151b). */
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnUnsupported;
+ 	default:
+ 		/* Values, notifications, ownership, timestamps...: accept and ignore. */
+ 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index fbcdfac..311014a 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -39,6 +39,8 @@ public:
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
++	bool                      clientMemory; /* the creator's pages (IOSurfaceAddress), prepared */
++	bool                      readOnly;     /* ...from a read-only mapping: mapped read-only */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -47,6 +49,15 @@ public:
+ 	uintptr_t kernelAddress();
+ };
+ 
++#define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++
++/* The seed: bumped by each unlock that was not read-only (CPU writes), never by users directly. */
++static inline uint32_t
++sweet_surface_seed_value(SweetSurface *s)
++{
++	return *(volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
++}
++
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
+ 
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 64f969a..9b14268 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -82,6 +82,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = SweetGPU;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetGPU;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index f78c669..e2927bd 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitc
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/JoanModem.cpp                                   optional iokitcpp
++iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index a20a764..0bb5871 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1040,6 +1040,44 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 	task_unlock(task);
+ }
+ 
++/* The current thread's user frame-pointer backtrace, for one-off diagnostics. */
++void sweet_user_backtrace(const char *tag);
++
++void
++sweet_user_backtrace(const char *tag)
++{
++	thread_t thread = current_thread();
++	arm_saved_state_t *ss = find_user_regs(thread);
++	vm_map_t map = get_task_map(current_task());
++	vm_shared_region_t sr = vm_shared_region_get(current_task());
++	uint64_t slide = 0, fp;
++	char line[400];
++	int n;
++
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	fp = get_saved_state_fp(ss);
++	n = snprintf(line, sizeof(line), "UBT %s slide 0x%llx pc 0x%llx lr 0x%llx bt", tag, slide,
++	    get_saved_state_pc(ss), get_saved_state_lr(ss));
++	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++		uint64_t frame[2];
++		if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++			break;
++		}
++		n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	printf("%s\n", line);
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ kern_return_t

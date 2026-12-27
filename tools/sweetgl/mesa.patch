@@ -1,0 +1,102 @@
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index 6eda810..ab48aa0 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -12,6 +12,13 @@
+ #include "freedreno_drm_perfetto.h"
+ #include "freedreno_priv.h"
+ 
++#ifdef __APPLE__
++void *sweet_drm_bo_map(int fd, uint64_t offset);
++#undef os_mmap
++#define os_mmap(addr, length, prot, flags, fd, offset) sweet_drm_bo_map(fd, offset)
++#define os_munmap(addr, length) 0
++#endif
++
+ simple_mtx_t table_lock = SIMPLE_MTX_INITIALIZER;
+ simple_mtx_t fence_lock = SIMPLE_MTX_INITIALIZER;
+ 
+diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
+index e8f01b8..a6c37f9 100644
+--- a/src/freedreno/meson.build
++++ b/src/freedreno/meson.build
+@@ -22,7 +22,7 @@ subdir('ir2')
+ subdir('ir3')
+ subdir('fdl')
+ 
+-if system_has_kms_drm
++if system_has_kms_drm or host_machine.system() == 'darwin'
+   subdir('drm')
+ endif
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 29134ba..0c3fdbb 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1745,6 +1745,12 @@ fd_layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *han
+    else
+       rsc->layout.pitchalign = MAX2(rsc->layout.pitchalign, 5);
+ 
++#ifdef __APPLE__
++   if (is_a5xx(screen) && handle->modifier == DRM_FORMAT_MOD_LINEAR &&
++       handle->stride % 64 == 0)
++      rsc->layout.pitchalign = 6;
++#endif
++
+    if (rsc->layout.pitch0 < (prsc->width0 * rsc->layout.cpp) ||
+        fd_resource_pitch(rsc, 0) != rsc->layout.pitch0)
+       return false;
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+@@ -39,6 +39,39 @@
+    free(fd5_ctx);
+ }
+ 
++#ifdef __APPLE__
++/*
++ * sweetgl: CoreAnimation samples the texture it is rendering into, with a
++ * texture barrier before each such draw. The generic barrier flushes the
++ * whole batch, a submit per draw (~1.4 ms each on taimen, boot 68). In GMEM
++ * bypass (FD_MESA_DEBUG=sysmem, always set by sweetgl) the draws write
++ * memory through the CCU: clean it and invalidate UCHE inside the batch, as
++ * a batch end (sysmem_fini) and the next start (emit_restore) would.
++ */
++static void
++fd5_texture_barrier(struct pipe_context *pctx, unsigned flags) in_dt
++{
++   struct fd_context *ctx = fd_context(pctx);
++
++   if (!FD_DBG(SYSMEM)) {
++      pctx->flush(pctx, NULL, 0);   /* what fd_texture_barrier does */
++      return;
++   }
++
++   struct fd_batch *batch = fd_context_batch(ctx);
++   struct fd_ringbuffer *ring = batch->draw;
++
++   fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
++   fd5_event_write(batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
++   fd_reset_wfi(batch); /* wait for the earlier draws and the CCU flush */
++   fd_wfi(batch, ring);
++   fd5_cache_flush(batch, ring);
++   fd5_event_write(batch, ring, PC_CCU_INVALIDATE_COLOR, false);
++
++   fd_batch_reference(&batch, NULL);
++}
++#endif
++
+ struct pipe_context *
+ fd5_context_create(struct pipe_screen *pscreen, void *priv,
+                    unsigned flags) disable_thread_safety_analysis
+@@ -81,6 +114,10 @@
+    if (!pctx)
+       return NULL;
+ 
++#ifdef __APPLE__
++   pctx->texture_barrier = fd5_texture_barrier;
++#endif
++
+    util_blitter_set_texture_multisample(fd5_ctx->base.blitter, true);
+ 
+    fd5_ctx->vsc_size_mem =
