@@ -1,0 +1,2437 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 511c568..6e102ac 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -116,6 +116,7 @@ bsd/dev/joan_blit.c			standard
+ bsd/dev/joan_clock.c			standard
+ bsd/dev/sweet_rpm.c			standard
+ bsd/dev/sweet_gpu.c			standard
++bsd/dev/joan_wlan.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/joan_wlan.c b/bsd/dev/joan_wlan.c
+new file mode 100644
+index 0000000..dc23020
+--- /dev/null
++++ b/bsd/dev/joan_wlan.c
+@@ -0,0 +1,1742 @@
++/*
++ * Wi-Fi station for the LG V30 (WCN3990 in the MSM8998): scan, WPA2-PSK join, data and Apple's 802.11
++ * requests, on top of the radio layer in iokit/Kernel/arm/JoanModem.cpp (modem, copy engines, HTC, HTT).
++ * From ios-taimen / ios-sailfish bsd/dev/sailfish_wlan.c (github.com/JeyKul/ios-taimen, MIT), with this
++ * chip's transmit formats (64-bit addresses, management frames over WMI) and without names or addresses in
++ * the log. The interface itself is iokit/Kernel/arm/JoanWLAN.cpp.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/crypto/sha1.h>
++#include <libkern/crypto/aes.h>
++#include <sys/random.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/kpi_socket.h>
++#include <sys/sockio.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/ether_if_module.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++#include <net/route.h>
++#include <kern/locks.h>
++#include <netinet/in.h>
++
++extern void sweet_log_flush(void);
++extern kern_return_t thread_terminate(thread_t);
++#define sweet_log_kick() sweet_log_flush()
++
++/* iokit/Kernel/arm/JoanModem.cpp; only this file's thread calls these once the radio is handed over */
++extern bool joan_radio_poll(void);              /* one received message, if any, to joan_wlan_wmi / _txdone / _msdu */
++extern bool joan_radio_wmi(const void *data, uint32_t len);     /* false: no credit yet */
++extern bool joan_radio_data(const uint8_t *fr, uint32_t len, uint16_t slot);
++extern bool joan_radio_mgmt(const uint8_t *fr, uint32_t len);
++extern bool joan_radio_alive(void);
++void joan_wlan_wmi(const uint8_t *p, uint32_t len);
++void joan_wlan_txdone(uint32_t status, uint32_t n, uint32_t last);
++void joan_wlan_msdu(const uint8_t *p, uint32_t len);
++void joan_wlan_go(void);
++void joan_wlan_address(uint8_t mac[6]);         /* for iokit/Kernel/arm/JoanWLAN.cpp, before the interface exists: ours, locally administered */
++
++#define WL_EP_WMI       1u
++#define WL_EP_OTHER     2u
++static uint8_t wl_msg[4096];
++static uint32_t wl_msg_len;
++static bool wl_msg_new;
++static uint32_t wl_tx[512];                     /* the WMI command being built */
++
++#define TAG_ARRAY_UINT32        0x10u
++#define TAG_ARRAY_BYTE          0x11u
++#define TAG_ARRAY_STRUC         0x12u
++#define TAG_ARRAY_FIXED_STRUC   0x13u
++#define WMI_START_SCAN_CMDID    0x3001u
++#define WMI_SCAN_CHAN_LIST_CMDID 0x3003u
++#define WMI_VDEV_CREATE_CMDID   0x5001u
++#define WMI_SCAN_EVTID          0x3001u
++#define WMI_MGMT_RX_EVTID       0x7001u
++#define TAG_START_SCAN          0x4du
++#define TAG_SCAN_CHAN_LIST      0x4fu
++#define TAG_CHANNEL             0x50u
++#define TAG_VDEV_CREATE         0x56u
++
++static void
++wl_msleep(uint32_t ms)
++{
++	(void)assert_wait_timeout((event_t)&wl_tx, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++wl_step(const char *what)
++{
++	printf("JOAN WLAN: %s\n", what);
++	sweet_log_kick();
++}
++
++static uint64_t
++wl_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000;
++}
++
++static uint32_t wl_htt_rx;                      /* MSDUs received */
++static int32_t wl_txc_id = -1;                  /* last data tx completion: slot, status */
++static uint16_t wl_txc_n;
++static uint32_t wl_txc_status;
++static uint8_t wl_mac[6];
++static uint8_t wl_eapol[512];                   /* last EAPOL-Key frame received */
++static uint32_t wl_eapol_len;
++static bool wl_net_up;                          /* connected: data frames go to the IOKit interface */
++
++extern void joan_wlan_iokit_link(bool up);
++extern void joan_wlan_iokit_input(mbuf_t m);
++extern void joan_wlan_iokit_event(uint32_t code, const void *data, uint32_t len);  /* Apple80211 event for wifid */
++#define A80211_EV_POWER_CHANGED 1
++#define A80211_EV_SSID_CHANGED  2
++#define A80211_EV_BSSID_CHANGED 3
++#define A80211_EV_LINK_CHANGED  4
++#define A80211_EV_ASSOC_DONE    9
++#define A80211_EV_SCAN_DONE     10
++
++/* Native-wifi data frame (header, LLC/SNAP at o) -> Ethernet frame to the interface. */
++static void
++wl_if_input(const uint8_t *p, uint32_t len, uint32_t o)
++{
++	mbuf_t m = NULL;
++	uint32_t n = len - o - 8;
++	if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 || mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 ||
++	    !(mbuf_flags(m) & MBUF_EXT) || mbuf_maxlen(m) < ETHER_HDR_LEN + n) {
++		if (m) {
++			mbuf_freem(m);
++		}
++		return;
++	}
++	uint8_t *e = mbuf_data(m);
++	bool fromds = p[1] & 2;
++	memcpy(e, (p + 4), 6);                    /* DA = A1 */
++	memcpy(e + 6, (p + (fromds ? 16 : 10)), 6);      /* SA = A3 from the AP, else A2 */
++	e[12] = p[o + 6];
++	e[13] = p[o + 7];
++	memcpy(e + ETHER_HDR_LEN, (p + o + 8), n);
++	mbuf_setlen(m, ETHER_HDR_LEN + n);
++	mbuf_pkthdr_setlen(m, ETHER_HDR_LEN + n);
++	joan_wlan_iokit_input(m);
++}
++
++
++void
++joan_wlan_wmi(const uint8_t *p, uint32_t len)
++{
++	wl_msg_len = MIN(len, (uint32_t)sizeof(wl_msg));
++	memcpy(wl_msg, p, wl_msg_len);
++	wl_msg_new = true;
++}
++
++void
++joan_wlan_txdone(uint32_t status, uint32_t n, uint32_t last)
++{
++	wl_txc_status = status;
++	wl_txc_n = (uint16_t)(wl_txc_n + n);
++	wl_txc_id = (int32_t)last;
++}
++
++/*
++ * One received MSDU (native-wifi decap: maybe 2 bytes of padding, an 802.11 header without QoS, then
++ * LLC/SNAP): EAPOL-Key is kept for the handshake, the rest goes to the interface.
++ */
++void
++joan_wlan_msdu(const uint8_t *p, uint32_t len)
++{
++	if (len < 40) {
++		return;
++	}
++	if ((p[0] & 0x0f) != 0x08 && (p[2] & 0x0f) == 0x08) {
++		p += 2;
++		len -= 2;
++	}
++	if (wl_htt_rx < 6) {
++		printf("JOAN WLAN: rx msdu len %u fc %02x%02x snap at 24: %02x%02x, at 26: %02x%02x\n", len, p[0], p[1], p[24], p[25],
++		    p[26], p[27]);
++	}
++	wl_htt_rx++;
++	for (uint32_t o = 24; o + 8 <= len && o <= 36; o += 2) {
++		if (p[o] != 0xaa || p[o + 1] != 0xaa || p[o + 2] != 3 || p[o + 3] || p[o + 4] || p[o + 5]) {
++			continue;
++		}
++		uint16_t type = (uint16_t)(p[o + 6] << 8 | p[o + 7]);
++		uint32_t n = len - o - 8;
++		if (type == 0x888e) {
++			if (n <= sizeof(wl_eapol)) {
++				memcpy(wl_eapol, p + o + 8, n);
++				wl_eapol_len = n;
++			}
++		} else if (wl_net_up && (p[0] & 0x0c) == 0x08) {
++			wl_if_input(p, len, o);
++		}
++		return;
++	}
++}
++
++/* Up to ms for one message: WL_EP_WMI (event in wl_msg), WL_EP_OTHER (handled), 0xff nothing. */
++static uint8_t
++wl_htc_poll(uint32_t ms)
++{
++	for (uint32_t t = 0;; t++) {
++		wl_msg_new = false;
++		if (joan_radio_poll()) {
++			return wl_msg_new ? WL_EP_WMI : WL_EP_OTHER;
++		}
++		if (t >= ms || !joan_radio_alive()) {
++			return 0xff;
++		}
++		wl_msleep(1);
++	}
++}
++
++static inline uint32_t
++le32(const uint8_t *p)
++{
++	return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static uint32_t *
++wl_tlv(uint32_t *w, uint32_t tag, uint32_t len)
++{
++	*w = tag << 16 | len;
++	return w + 1;
++}
++
++
++/* Waits for a credit; events that arrive meanwhile are lost to the caller, so callers wait for theirs after. */
++static bool
++wl_wmi_send(uint32_t *end)
++{
++	uint32_t len = (uint32_t)((uint8_t *)end - (uint8_t *)wl_tx);
++	for (uint64_t t = wl_ms() + 2000; wl_ms() < t && joan_radio_alive();) {
++		if (joan_radio_wmi(wl_tx, len)) {
++			return true;
++		}
++		(void)wl_htc_poll(1);
++	}
++	printf("JOAN WLAN: WMI command %#x not sent (no credit)\n", wl_tx[0]);
++	return false;
++}
++
++/* scan channels: 2.4 GHz 1-13, 5 GHz 36-64, 100-144, 149-165 (the last two groups and 52-64 listen only) */
++#define WL_NCHAN 37u
++static uint32_t
++wl_freq(unsigned i)
++{
++	return i < 13 ? 2412 + 5 * i : i < 21 ? 5180 + 20 * (i - 13) : i < 32 ? 5500 + 20 * (i - 21) : 5745 + 20 * (i - 32);
++}
++
++/* The network to join and what its beacon said. */
++static char wl_ssid[33], wl_psk[64];
++static struct {
++	uint8_t bssid[6], rsn[64];
++	uint32_t ch, snr, cap, rsn_len;
++	bool found;
++} wl_bss;
++
++/* Networks of the last scan, for wifid (SCAN_RESULT): beacon fields and IEs. */
++#define WL_NETS 64u
++static struct wl_net {
++	uint8_t bssid[6], ssid_len, ssid[32];
++	uint16_t cap, bint, ie_len;
++	uint32_t ch, snr;
++	uint8_t ie[1024];
++} wl_nets[WL_NETS];
++static uint32_t wl_nnets, wl_scan_next;         /* entries; next one SCAN_RESULT returns */
++static volatile bool wl_scan_req;               /* wifid asked for a scan (SCAN_REQ): wl_run does it */
++
++/* wifid's join / leave / power requests for the Wi-Fi thread (under wl_ifq_lock), and their state. */
++static struct wl_req {
++	bool join, leave, power_set, power_on, have_pmk;
++	uint8_t ssid_len, ssid[32], bssid[6], pass_len, pass[64], pmk[32];
++} wl_req;
++static volatile bool wl_ready, wl_power = true, wl_joining;    /* wl_run is running; radio on (for iOS); a join runs */
++static volatile uint32_t wl_join_result;        /* ASSOCIATE_RESULT: 0 running, 1 joined, 21 wrong key, 2 failed */
++static bool wl_use_pmk, wl_auth_fail;           /* the join's key is wl_pmk_given; its 4-way handshake got no msg 3 */
++static uint8_t wl_pmk_given[32];
++static int wl_irq_chan;                         /* the Wi-Fi thread sleeps here between interrupts (wl_idle) */
++#define wl_kick()       thread_wakeup(&wl_irq_chan)     /* work for the thread: frames, wifid's requests */
++
++/* 802.11 frame of the WMI MGMT_RX event in wl_msg (header TLV, then a byte array); NULL if malformed. */
++static const uint8_t *
++wl_mgmt_frame(uint32_t *flen)
++{
++	uint32_t hl = le32(&wl_msg[4]) & 0xffff, fo = 8 + hl + 4;
++	if (fo + 24 > wl_msg_len) {
++		return NULL;
++	}
++	*flen = le32(&wl_msg[fo - 4]) & 0xffff;
++	return fo + *flen <= wl_msg_len ? &wl_msg[fo] : NULL;
++}
++
++/* Scan all channels (the first time: channel list and vdev 0 too); wl_nets gets every BSS. */
++static bool
++wl_scan(void)
++{
++	static bool ready;
++	bool quiet = ready;                             /* rescans for wifid: only the summary line */
++	uint32_t *w0 = wl_tx, *w = w0;
++	if (ready) {
++		goto scan;
++	}
++	wl_step("scan setup");
++	*w++ = WMI_SCAN_CHAN_LIST_CMDID;
++	w = wl_tlv(w, TAG_SCAN_CHAN_LIST, 4);
++	*w++ = WL_NCHAN;
++	w = wl_tlv(w, TAG_ARRAY_STRUC, WL_NCHAN * 28);
++	for (unsigned i = 0; i < WL_NCHAN; i++) {
++		uint32_t f = wl_freq(i);
++		w = wl_tlv(w, TAG_CHANNEL, 24);
++		*w++ = f;
++		*w++ = f;                               /* band_center_freq1 */
++		*w++ = 0;
++		*w++ = f < 3000 ? 1u : 0u | 1u << 7;    /* mode 11G / 11A + PASSIVE */
++		*w++ = 40u << 8 | 40u << 16;            /* min 0, max 20 dBm, reg 20 dBm (0.5 dB units) */
++		*w++ = 40u << 8;                        /* max tx power */
++	}
++	if (!wl_wmi_send(w)) {
++		return false;
++	}
++	w = w0;
++	*w++ = WMI_VDEV_CREATE_CMDID;
++	w = wl_tlv(w, TAG_VDEV_CREATE, 20);
++	*w++ = 0;                                       /* vdev 0 */
++	*w++ = 2;                                       /* STA */
++	*w++ = 0;
++	*w++ = wl_mac[0] | wl_mac[1] << 8 | wl_mac[2] << 16 | (uint32_t)wl_mac[3] << 24;
++	*w++ = wl_mac[4] | wl_mac[5] << 8;
++	if (!wl_wmi_send(w)) {
++		return false;
++	}
++	ready = true;
++
++scan:
++	if (!quiet) {
++		wl_step("scan");
++	}
++	wl_nnets = 0;
++	w = w0;
++	*w++ = WMI_START_SCAN_CMDID;
++	w = wl_tlv(w, TAG_START_SCAN, 25 * 4);
++	static const uint32_t common[15] = {
++		0xa001, 0xa001, 0, 1,                   /* scan id, requestor, vdev, priority low */
++		0x11f,                                  /* events: started, completed, bss/foreign chan, dequeued, exit */
++		50, 150, 50, 500, 0, 0, 0, 20000, 5,    /* dwell active/passive, rest min/max, ..., max time, probe delay */
++		0x1u | 0x10u | 0x20u,                   /* PASSIVE, CHAN_STAT_EVENT, FILTER_PROBE_REQ (inverted in WMI-TLV) */
++	};
++	for (int i = 0; i < 15; i++) {
++		*w++ = common[i];
++	}
++	*w++ = 0;                                       /* burst duration */
++	*w++ = WL_NCHAN;
++	*w++ = 1;                                       /* bssids: broadcast */
++	*w++ = 0;                                       /* ssids */
++	*w++ = 0;                                       /* ie len */
++	*w++ = 3;                                       /* probes */
++	*w++ = 0; *w++ = 0; *w++ = 0; *w++ = 0;         /* mac addr, mask */
++	w = wl_tlv(w, TAG_ARRAY_UINT32, WL_NCHAN * 4);
++	for (unsigned i = 0; i < WL_NCHAN; i++) {
++		*w++ = wl_freq(i);
++	}
++	w = wl_tlv(w, TAG_ARRAY_FIXED_STRUC, 0);
++	w = wl_tlv(w, TAG_ARRAY_FIXED_STRUC, 8);
++	*w++ = 0xffffffffu;
++	*w++ = 0xffffu;
++	w = wl_tlv(w, TAG_ARRAY_BYTE, 0);
++	if (!wl_wmi_send(w)) {
++		return false;
++	}
++
++	/* Collect beacons until the scan completes (or 20 s). */
++	static uint32_t hist_id[16], hist_n[16];
++	unsigned nseen = 0, events = 0, nhist = 0, mgmt = 0;
++	bool done = false;
++	for (uint64_t end = wl_ms() + 20000; wl_ms() < end && !done && joan_radio_alive();) {
++		if (wl_htc_poll(10) != WL_EP_WMI || wl_msg_len < 8) {
++			continue;
++		}
++		uint32_t ev = le32(wl_msg) & 0xffffffu;
++		unsigned hi = 0;
++		while (hi < nhist && hist_id[hi] != ev) {
++			hi++;
++		}
++		if (hi == nhist && nhist < 16) {
++			hist_id[nhist++] = ev;
++			if (!quiet) printf("JOAN WLAN: first event %#x (%u bytes): %08x %08x %08x %08x %08x %08x %08x %08x\n", ev, wl_msg_len,
++			    le32(&wl_msg[4]), le32(&wl_msg[8]), le32(&wl_msg[12]), le32(&wl_msg[16]), le32(&wl_msg[20]),
++			    le32(&wl_msg[24]), le32(&wl_msg[28]), le32(&wl_msg[32]));
++		}
++		if (hi < 16) {
++			hist_n[hi]++;
++		}
++		if (ev == WMI_SCAN_EVTID) {
++			uint32_t e = le32(&wl_msg[8]), reason = le32(&wl_msg[12]), f = le32(&wl_msg[16]);
++			if (!quiet && (events++ < 4 || e == 2)) {
++				printf("JOAN WLAN: scan event %#x reason %u freq %u\n", e, reason, f);
++			}
++			done = e == 2;                  /* COMPLETED */
++		} else if (ev == WMI_MGMT_RX_EVTID) {
++			mgmt++;
++			uint32_t snr = le32(&wl_msg[12]), ch = le32(&wl_msg[8]), flen = 0;
++			const uint8_t *fr = wl_mgmt_frame(&flen), *bssid = fr ? fr + 16 : NULL;
++			if (!fr || flen < 36 || (fr[0] != 0x80 && fr[0] != 0x50)) {
++				continue;                       /* beacons and probe responses only */
++			}
++			bool dup = false;
++			for (unsigned i = 0; i < wl_nnets && !dup; i++) {
++				dup = memcmp(wl_nets[i].bssid, bssid, 6) == 0;
++			}
++			if (dup || wl_nnets >= WL_NETS) {
++				continue;
++			}
++			struct wl_net *net = &wl_nets[wl_nnets++];
++			nseen++;
++			memcpy(net->bssid, bssid, 6);
++			net->ch = ch;
++			net->snr = snr;
++			net->bint = fr[32] | fr[33] << 8;
++			net->cap = fr[34] | fr[35] << 8;
++			net->ie_len = (uint16_t)(flen - 36 < sizeof(net->ie) ? flen - 36 : sizeof(net->ie));
++			memcpy(net->ie, fr + 36, net->ie_len);
++			net->ssid_len = 0;
++			char ssid[33] = "";
++			const uint8_t *rsn = NULL;
++			for (uint32_t o = 36; o + 2 <= flen && o + 2 + fr[o + 1] <= flen; o += 2 + fr[o + 1]) {
++				if (fr[o] == 0 && fr[o + 1] <= 32 && !ssid[0]) {
++					net->ssid_len = fr[o + 1];
++					memcpy(net->ssid, fr + o + 2, fr[o + 1]);
++					for (int i = 0; i < fr[o + 1]; i++) {
++						ssid[i] = (fr[o + 2 + i] >= 0x20 && fr[o + 2 + i] < 0x7f) ? (char)fr[o + 2 + i] : '?';
++					}
++					ssid[fr[o + 1]] = 0;
++				} else if (fr[o] == 0x30 && fr[o + 1] + 2u <= sizeof(wl_bss.rsn)) {
++					rsn = &fr[o];
++				}
++			}
++			/* Our network: prefer 2.4 GHz (no passive/DFS rules), then the stronger signal. */
++			if (!wl_net_up && wl_ssid[0] && strcmp(ssid, wl_ssid) == 0 && rsn &&
++			    (!wl_bss.found || (ch <= 14 && wl_bss.ch > 14) || ((ch <= 14) == (wl_bss.ch <= 14) && snr > wl_bss.snr))) {
++				memcpy(wl_bss.bssid, bssid, 6);
++				wl_bss.ch = ch;
++				wl_bss.snr = snr;
++				wl_bss.cap = fr[34] | fr[35] << 8;
++				wl_bss.rsn_len = rsn[1] + 2u;
++				memcpy(wl_bss.rsn, rsn, wl_bss.rsn_len);
++				wl_bss.found = true;
++			}
++			if (!quiet) printf("JOAN WLAN: net %u: ch %u snr %u%s\n", nseen, ch, snr, rsn ? " RSN" : "");
++		}
++	}
++	wl_scan_next = 0;
++	printf("JOAN WLAN: scan %s: %u networks, %u mgmt rx events, %u HTT rx MSDUs\n", done ? "complete" : "TIMEOUT", nseen, mgmt, wl_htt_rx);
++	for (unsigned i = 0; i < nhist && !quiet; i++) {
++		printf("JOAN WLAN: event %#x x %u\n", hist_id[i], hist_n[i]);
++	}
++	sweet_log_kick();
++	return nseen > 0;
++}
++
++/*
++ * Stage 4: join a WPA2-PSK (CCMP) network the way ath10k + mac80211 +
++ * wpa_supplicant do it: vdev start on the BSS channel, peer create,
++ * open-system auth and association (management frames over HTT TX_FRM),
++ * peer assoc + vdev up, then the 4-way handshake with our own supplicant
++ * (EAPOL in native-wifi frames over HTT), PTK/GTK into the firmware, peer
++ * authorized. A DHCP DISCOVER then checks the encrypted data path.
++ */
++#define WMI_VDEV_START_CMDID            0x5003u
++#define WMI_VDEV_UP_CMDID               0x5005u
++#define WMI_VDEV_STOP_CMDID             0x5006u
++#define WMI_VDEV_DOWN_CMDID             0x5007u
++#define WMI_VDEV_INSTALL_KEY_CMDID      0x5009u
++#define WMI_PEER_CREATE_CMDID           0x6001u
++#define WMI_PEER_DELETE_CMDID           0x6002u
++#define WMI_PEER_SET_PARAM_CMDID        0x6004u
++#define WMI_PEER_ASSOC_CMDID            0x6005u
++#define WMI_STA_PS_MODE_CMDID           0x9001u
++#define WMI_VDEV_START_RESP_EVTID       0x5001u
++#define WMI_VDEV_STOPPED_EVTID          0x5002u
++#define WMI_INSTALL_KEY_DONE_EVTID      0x5003u
++#define WMI_PEER_KICKOUT_EVTID          0x6001u
++#define WMI_ROAM_EVTID                  0xb001u /* {vdev, reason (2 beacon miss, 3 low rssi), rssi} */
++#define TAG_VDEV_START                  0x58u
++#define TAG_VDEV_UP                     0x5cu
++#define TAG_VDEV_STOP                   0x5du
++#define TAG_VDEV_DOWN                   0x5eu
++#define TAG_INSTALL_KEY                 0x60u
++#define TAG_PEER_CREATE                 0x61u
++#define TAG_PEER_DELETE                 0x62u
++#define TAG_PEER_SET_PARAM              0x64u
++#define TAG_PEER_ASSOC                  0x65u
++#define TAG_VHT_RATE_SET                0x66u
++#define TAG_STA_PS_MODE                 0x6cu
++#define WL_TXSLOTS                      32u             /* slot = msdu id */
++
++/* EAPOL-Key frame offsets, 802.1X header included. */
++#define EK_INFO         5
++#define EK_REPLAY       9
++#define EK_NONCE        17
++#define EK_RSC          65
++#define EK_MIC          81
++#define EK_DATA         99      /* key data length at 97 */
++
++/* HMAC-SHA1 over a || b (key at most 64 bytes); out may alias a. */
++static void
++wl_hmac_sha1(const void *key, size_t klen, const void *a, size_t alen, const void *b, size_t blen, uint8_t out[20])
++{
++	uint8_t k[64] = { 0 }, pad[64];
++	SHA1_CTX c;
++	memcpy(k, key, klen);
++	for (int i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x36;
++	}
++	SHA1Init(&c);
++	SHA1Update(&c, pad, 64);
++	SHA1Update(&c, a, alen);
++	if (blen) {
++		SHA1Update(&c, b, blen);
++	}
++	SHA1Final(out, &c);
++	for (int i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x5c;
++	}
++	SHA1Init(&c);
++	SHA1Update(&c, pad, 64);
++	SHA1Update(&c, out, 20);
++	SHA1Final(out, &c);
++}
++
++/* PMK = PBKDF2-HMAC-SHA1(passphrase, ssid, 4096, 32) */
++static void
++wl_pmk(const char *psk, const char *ssid, uint8_t pmk[32])
++{
++	size_t pl = strlen(psk), sl = strlen(ssid);
++	for (uint8_t blk = 1; blk <= 2; blk++) {
++		uint8_t cnt[4] = { 0, 0, 0, blk }, u[20], t[20];
++		wl_hmac_sha1(psk, pl, ssid, sl, cnt, 4, u);
++		memcpy(t, u, 20);
++		for (int i = 1; i < 4096; i++) {
++			wl_hmac_sha1(psk, pl, u, 20, NULL, 0, u);
++			for (int j = 0; j < 20; j++) {
++				t[j] ^= u[j];
++			}
++		}
++		memcpy(pmk + 20 * (blk - 1), t, blk == 1 ? 20 : 12);
++	}
++}
++
++/* IEEE 802.11 PRF-SHA1: HMAC(key, label || 0 || data || i), i = 0, 1, ... */
++static void
++wl_prf(const uint8_t *key, size_t klen, const char *label, const uint8_t *data, size_t dlen, uint8_t *out, size_t olen)
++{
++	uint8_t buf[128], h[20];
++	size_t ll = strlen(label) + 1;
++	memcpy(buf, label, ll);
++	memcpy(buf + ll, data, dlen);
++	for (uint8_t i = 0; olen; i++) {
++		size_t n = olen < 20 ? olen : 20;
++		buf[ll + dlen] = i;
++		wl_hmac_sha1(key, klen, buf, ll + dlen + 1, NULL, 0, h);
++		memcpy(out, h, n);
++		out += n;
++		olen -= n;
++	}
++}
++
++/* RFC 3394 AES key unwrap (128-bit KEK): len bytes in, len - 8 out. */
++static bool
++wl_unwrap(const uint8_t kek[16], const uint8_t *in, size_t len, uint8_t *out)
++{
++	size_t n = len / 8 - 1;
++	uint8_t a[8], b[16];
++	aes_decrypt_ctx ctx;
++	if (len < 24 || len % 8) {
++		return false;
++	}
++	aes_decrypt_key128(kek, &ctx);
++	memcpy(a, in, 8);
++	memcpy(out, in + 8, 8 * n);
++	for (int j = 5; j >= 0; j--) {
++		for (size_t i = n; i >= 1; i--) {
++			uint64_t t = (uint64_t)n * (uint64_t)j + i;
++			memcpy(b, a, 8);
++			for (int k = 0; k < 8; k++) {
++				b[7 - k] ^= (uint8_t)(t >> (8 * k));
++			}
++			memcpy(b + 8, out + 8 * (i - 1), 8);
++			aes_decrypt(b, b, &ctx);
++			memcpy(a, b, 8);
++			memcpy(out + 8 * (i - 1), b + 8, 8);
++		}
++	}
++	for (int k = 0; k < 8; k++) {
++		if (a[k] != 0xa6) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* Known answers: IEEE 802.11 PSK vector ("password", "IEEE") and RFC 3394 4.1. */
++static bool
++wl_crypto_selftest(void)
++{
++	static const uint8_t pmk_ok[32] = {
++		0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef, 0x9e, 0xbb, 0x4b, 0x90, 0xb3, 0x8a, 0x5f, 0x90,
++		0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2, 0x3a, 0xed, 0x76, 0x2e, 0x97, 0x10, 0xa1, 0x2e
++	};
++	static const uint8_t kek[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
++	static const uint8_t wrapped[24] = {
++		0x1f, 0xa6, 0x8b, 0x0a, 0x81, 0x12, 0xb4, 0x47, 0xae, 0xf3, 0x4b, 0xd8, 0xfb, 0x5a, 0x7b, 0x82,
++		0x9d, 0x3e, 0x86, 0x23, 0x71, 0xd2, 0xcf, 0xe5
++	};
++	static const uint8_t plain[16] = {
++		0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff
++	};
++	uint8_t pmk[32], out[16];
++	wl_pmk("password", "IEEE", pmk);
++	bool ok1 = memcmp(pmk, pmk_ok, 32) == 0, ok2 = wl_unwrap(kek, wrapped, 24, out) && memcmp(out, plain, 16) == 0;
++	printf("JOAN WLAN: crypto self-test: PBKDF2 %s, AES unwrap %s\n", ok1 ? "ok" : "FAIL", ok2 ? "ok" : "FAIL");
++	return ok1 && ok2;
++}
++
++static void
++wl_put_mac(uint32_t *w, const uint8_t *m)
++{
++	w[0] = m[0] | m[1] << 8 | m[2] << 16 | (uint32_t)m[3] << 24;
++	w[1] = m[4] | m[5] << 8;
++}
++
++/* Start a WMI command with one fixed-param TLV of len bytes; returns its value (zeroed). */
++static uint32_t *
++wl_wmi_begin(uint32_t cmd, uint32_t tag, uint32_t len)
++{
++	uint32_t *w = wl_tx;
++	bzero(w, 512);
++	*w++ = cmd;
++	return wl_tlv(w, tag, len);
++}
++
++static bool
++wl_noisy(uint32_t ev)
++{
++	return ev != WMI_MGMT_RX_EVTID && ev != 0x1d011u && ev != 0x4002u;    /* not beacons, fw debug log, chan info */
++}
++
++/* Wait for WMI event id; other events are printed (except the frequent ones). */
++static bool
++wl_wmi_event(uint32_t id, uint32_t ms)
++{
++	for (uint64_t end = wl_ms() + ms; wl_ms() < end;) {
++		if (wl_htc_poll(10) == WL_EP_WMI && wl_msg_len >= 4) {
++			uint32_t ev = le32(wl_msg) & 0xffffffu;
++			if (ev == id) {
++				return true;
++			}
++			if (wl_noisy(ev)) {
++				printf("JOAN WLAN: WMI event %#x (%u bytes)\n", ev, wl_msg_len);
++			}
++		}
++	}
++	return false;
++}
++
++/* Wait for a management frame of type fc from the BSS to us. */
++static const uint8_t *
++wl_wait_mgmt(uint8_t fc, uint32_t ms, uint32_t *flen)
++{
++	for (uint64_t end = wl_ms() + ms; wl_ms() < end;) {
++		if (wl_htc_poll(10) != WL_EP_WMI || wl_msg_len < 8) {
++			continue;
++		}
++		uint32_t ev = le32(wl_msg) & 0xffffffu;
++		if (ev != WMI_MGMT_RX_EVTID) {
++			if (wl_noisy(ev)) {
++				printf("JOAN WLAN: WMI event %#x (%u bytes)\n", ev, wl_msg_len);
++			}
++			continue;
++		}
++		const uint8_t *fr = wl_mgmt_frame(flen);
++		if (fr && fr[0] == fc && memcmp(fr + 4, wl_mac, 6) == 0 && memcmp(fr + 10, wl_bss.bssid, 6) == 0) {
++			return fr;
++		}
++	}
++	return NULL;
++}
++
++
++static uint16_t wl_tx_id;
++
++/* mgmt: over WMI (or HTT, JoanModem.cpp decides). Data: a free slot first; at most 31 frames are out. */
++static bool
++wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
++{
++	if (mgmt) {
++		for (uint64_t end = wl_ms() + 1000; wl_ms() < end && joan_radio_alive();) {
++			if (joan_radio_mgmt(fr, len)) {
++				return true;
++			}
++			(void)wl_htc_poll(1);
++		}
++		return false;
++	}
++	for (uint64_t end = wl_ms() + 50; (uint16_t)(wl_tx_id - wl_txc_n) >= WL_TXSLOTS - 1;) {
++		if (wl_ms() >= end) {
++			wl_txc_n = wl_tx_id;
++			break;
++		}
++		(void)wl_htc_poll(0);
++	}
++	uint16_t id = ++wl_tx_id;
++	wl_txc_id = -1;
++	return joan_radio_data(fr, len, (uint16_t)(id % WL_TXSLOTS));
++}
++
++static bool
++wl_tx_wait(uint32_t ms)
++{
++	int32_t slot = (int32_t)(wl_tx_id % WL_TXSLOTS);
++	for (uint64_t end = wl_ms() + ms; wl_ms() < end && wl_txc_id != slot;) {
++		(void)wl_htc_poll(10);
++	}
++	return wl_txc_id == slot;
++}
++
++/* 802.11 header to the BSS: A1 BSSID, A2 us, A3 a3. */
++static uint32_t
++wl_hdr(uint8_t *f, uint8_t fc0, uint8_t fc1, const uint8_t *a3)
++{
++	bzero(f, 24);
++	f[0] = fc0;
++	f[1] = fc1;
++	memcpy(f + 4, wl_bss.bssid, 6);
++	memcpy(f + 10, wl_mac, 6);
++	memcpy(f + 16, a3, 6);
++	return 24;
++}
++
++/* Data frame (ToDS) with LLC/SNAP for ethertype. */
++static bool
++wl_data_tx(const uint8_t *da, uint16_t type, const uint8_t *body, uint32_t len)
++{
++	static uint8_t f[2048];
++	uint32_t n = wl_hdr(f, 0x08, 0x01, da);
++	const uint8_t snap[8] = { 0xaa, 0xaa, 3, 0, 0, 0, (uint8_t)(type >> 8), (uint8_t)type };
++	if (n + 8 + len > sizeof(f)) {
++		return false;
++	}
++	memcpy(f + n, snap, 8);
++	memcpy(f + n + 8, body, len);
++	return wl_htt_tx(f, n + 8 + len, false);
++}
++
++static bool
++wl_wmi_simple(uint32_t cmd, uint32_t tag, const uint32_t *v, uint32_t words)
++{
++	uint32_t *w = wl_wmi_begin(cmd, tag, 4 * words);
++	memcpy(w, v, 4 * words);
++	return wl_wmi_send(w + words);
++}
++
++static bool
++wl_install_key(uint32_t idx, uint32_t flags, const uint8_t *key, const uint8_t *rsc)
++{
++	uint32_t *w = wl_wmi_begin(WMI_VDEV_INSTALL_KEY_CMDID, TAG_INSTALL_KEY, 92);
++	wl_put_mac(&w[1], wl_bss.bssid);
++	w[3] = idx;
++	w[4] = flags;                                   /* 0 pairwise, 1 group */
++	w[5] = 4;                                       /* AES_CCM */
++	if (rsc) {
++		w[6] = le32(rsc);
++		w[7] = rsc[4] | rsc[5] << 8;
++	}
++	w[20] = 16;                                     /* key len, no MIC keys */
++	w = wl_tlv(w + 23, TAG_ARRAY_BYTE, 16);
++	memcpy(w, key, 16);
++	if (!wl_wmi_send(w + 4)) {
++		return false;
++	}
++	bool ok = wl_wmi_event(WMI_INSTALL_KEY_DONE_EVTID, 1000);
++	printf("JOAN WLAN: key %u (%s) installed: %s status %u\n", idx, flags ? "group" : "pairwise", ok ? "done" : "NO EVENT",
++	    ok ? le32(&wl_msg[8 + 20]) : 0);           /* vdev, peer, key idx, key flags, status */
++	return ok && le32(&wl_msg[8 + 20]) == 0;
++}
++
++/* Our RSN element: group cipher as the AP's, pairwise CCMP, AKM PSK, no capabilities. */
++static uint8_t wl_rsn[22] = { 0x30, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
++
++static bool
++wl_rsn_check(void)
++{
++	const uint8_t *r = wl_bss.rsn, *end = r + wl_bss.rsn_len, *o = r + 8;
++	bool ccmp = false, psk = false;
++	if (wl_bss.rsn_len < 8) {
++		return false;
++	}
++	memcpy(wl_rsn + 4, r + 4, 4);
++	uint32_t n = o + 2 <= end ? (o[0] | o[1] << 8) : 0;
++	for (o += 2; n-- && o + 4 <= end; o += 4) {
++		ccmp |= o[0] == 0 && o[1] == 0x0f && o[2] == 0xac && o[3] == 4;
++	}
++	n = o + 2 <= end ? (o[0] | o[1] << 8) : 0;
++	for (o += 2; n-- && o + 4 <= end; o += 4) {
++		psk |= o[0] == 0 && o[1] == 0x0f && o[2] == 0xac && o[3] == 2;
++	}
++	uint32_t caps = o + 2 <= end ? (o[0] | o[1] << 8) : 0;
++	printf("JOAN WLAN: AP RSN: group cipher %u, pairwise CCMP %s, AKM PSK %s, caps %#x\n", r[7], ccmp ? "yes" : "NO",
++	    psk ? "yes" : "NO", caps);
++	return ccmp && psk && r[7] == 4 && !(caps & 0x40);     /* CCMP group; no required MFP */
++}
++
++/* The PTK (KCK, KEK, TK) and the AP's last replay counter, for group rekeys. */
++static uint8_t wl_ptk[48], wl_replay[8];
++
++/* GTK KDE in unwrapped key data kd (len bytes): key and id; false if absent. */
++static bool
++wl_gtk(const uint8_t *kd, uint32_t len, uint8_t gtk[16], uint8_t *id)
++{
++	for (uint32_t o = 0; o + 2 <= len && o + 2 + kd[o + 1] <= len; o += 2u + kd[o + 1]) {
++		if (kd[o] == 0xdd && kd[o + 1] == 6 + 16 && kd[o + 2] == 0 && kd[o + 3] == 0x0f && kd[o + 4] == 0xac && kd[o + 5] == 1) {
++			*id = kd[o + 6] & 3;
++			memcpy(gtk, kd + o + 8, 16);
++			return true;
++		}
++	}
++	return false;
++}
++
++/* The 4-way handshake: PTK from msg 1, msg 2 back, msg 3 checked, GTK unwrapped, msg 4, keys installed. */
++static bool
++wl_4way(void)
++{
++	static uint8_t e[512], r[EK_DATA + sizeof(wl_rsn)], kd[256];
++	uint8_t pmk[32], *ptk = wl_ptk, snonce[32], anonce[32], gtk[16], gtk_id = 0, rsc[8];
++	bool have_ptk = false, done = false;
++	if (wl_use_pmk) {
++		memcpy(pmk, wl_pmk_given, sizeof(pmk));
++	} else {
++		wl_pmk(wl_psk, wl_ssid, pmk);
++	}
++	wl_auth_fail = false;
++	read_random(snonce, sizeof(snonce));
++	for (uint64_t end = wl_ms() + 10000; wl_ms() < end && !done;) {
++		if (!wl_eapol_len) {
++			(void)wl_htc_poll(10);
++			continue;
++		}
++		uint32_t n = wl_eapol_len;
++		memcpy(e, wl_eapol, n);
++		wl_eapol_len = 0;
++		uint32_t elen = 4u + (e[2] << 8 | e[3]), info = e[EK_INFO] << 8 | e[EK_INFO + 1];
++		uint32_t dlen = e[EK_DATA - 2] << 8 | e[EK_DATA - 1];
++		if (e[1] != 3 || elen > n || elen < EK_DATA || EK_DATA + dlen > elen) {
++			printf("JOAN WLAN: EAPOL: not a key frame (type %u len %u of %u)\n", e[1], elen, n);
++			continue;
++		}
++		if ((info & 0x1c8u) == 0x88u) {                 /* msg 1: pairwise, ack, no MIC */
++			uint8_t d[76];
++			bool lo = memcmp(wl_mac, wl_bss.bssid, 6) < 0;
++			memcpy(anonce, e + EK_NONCE, 32);
++			memcpy(d, lo ? wl_mac : wl_bss.bssid, 6);
++			memcpy(d + 6, lo ? wl_bss.bssid : wl_mac, 6);
++			lo = memcmp(snonce, anonce, 32) < 0;
++			memcpy(d + 12, lo ? snonce : anonce, 32);
++			memcpy(d + 44, lo ? anonce : snonce, 32);
++			wl_prf(pmk, 32, "Pairwise key expansion", d, 76, ptk, 48);
++			have_ptk = true;
++			uint32_t rl = EK_DATA + sizeof(wl_rsn);
++			bzero(r, rl);
++			r[0] = 1;
++			r[1] = 3;
++			r[2] = (uint8_t)((rl - 4) >> 8);
++			r[3] = (uint8_t)(rl - 4);
++			r[4] = 2;                               /* RSN key descriptor */
++			r[EK_INFO] = 0x01;                      /* MIC | pairwise | HMAC-SHA1/AES */
++			r[EK_INFO + 1] = 0x0a;
++			memcpy(r + EK_REPLAY, e + EK_REPLAY, 8);
++			memcpy(r + EK_NONCE, snonce, 32);
++			r[EK_DATA - 1] = sizeof(wl_rsn);
++			memcpy(r + EK_DATA, wl_rsn, sizeof(wl_rsn));
++			uint8_t mic[20];
++			wl_hmac_sha1(ptk, 16, r, rl, NULL, 0, mic);
++			memcpy(r + EK_MIC, mic, 16);
++			bool sent = wl_data_tx(wl_bss.bssid, 0x888e, r, rl);
++			printf("JOAN WLAN: EAPOL 1/4 (info %#x) -> 2/4 %s\n", info, sent ? "sent" : "SEND FAILED");
++		} else if ((info & 0x1c8u) == 0x1c8u && have_ptk) {   /* msg 3: pairwise, install, ack, MIC */
++			uint8_t mic[20], got[16];
++			memcpy(got, e + EK_MIC, 16);
++			bzero(e + EK_MIC, 16);
++			wl_hmac_sha1(ptk, 16, e, elen, NULL, 0, mic);
++			if (memcmp(mic, got, 16) != 0 || memcmp(e + EK_NONCE, anonce, 32) != 0) {
++				printf("JOAN WLAN: EAPOL 3/4: MIC or ANonce mismatch (wrong passphrase?)\n");
++				continue;
++			}
++			bool gtk_ok = (info & 0x1000u) && dlen >= 16 && dlen <= sizeof(kd) + 8 && wl_unwrap(ptk + 16, e + EK_DATA, dlen, kd) &&
++			    wl_gtk(kd, dlen - 8, gtk, &gtk_id);
++			memcpy(rsc, e + EK_RSC, 8);
++			memcpy(wl_replay, e + EK_REPLAY, 8);
++			uint32_t rl = EK_DATA;
++			bzero(r, rl);
++			r[0] = 1;
++			r[1] = 3;
++			r[3] = EK_DATA - 4;
++			r[4] = 2;
++			r[EK_INFO] = 0x03;                      /* secure | MIC | pairwise | v2 */
++			r[EK_INFO + 1] = 0x0a;
++			memcpy(r + EK_REPLAY, e + EK_REPLAY, 8);
++			wl_hmac_sha1(ptk, 16, r, rl, NULL, 0, mic);
++			memcpy(r + EK_MIC, mic, 16);
++			bool sent = wl_data_tx(wl_bss.bssid, 0x888e, r, rl) && wl_tx_wait(1000);
++			printf("JOAN WLAN: EAPOL 3/4 (info %#x, GTK %s id %u) -> 4/4 %s (tx status %u)\n", info, gtk_ok ? "ok" : "MISSING",
++			    gtk_id, sent ? "sent" : "SEND FAILED", wl_txc_status);
++			done = gtk_ok && wl_install_key(0, 0, ptk + 32, NULL) && wl_install_key(gtk_id, 1, gtk, rsc);
++			if (!done) {
++				break;
++			}
++		} else {
++			printf("JOAN WLAN: EAPOL key info %#x ignored\n", info);
++		}
++	}
++	wl_auth_fail = have_ptk && !done;               /* msg 1 came, msg 3 never: the AP refused our MIC (wrong key) */
++	bzero(pmk, sizeof(pmk));
++	bzero(gtk, sizeof(gtk));
++	return done;
++}
++
++/*
++ * Group key handshake (the AP rotates the GTK, often hourly): msg 1 checked
++ * and replay-protected, new GTK installed, msg 2 back. False on a pairwise
++ * msg 1 (PTK rekey): the caller rejoins.
++ */
++static bool
++wl_rekey(void)
++{
++	static uint8_t e[512], r[EK_DATA], kd[256];
++	uint8_t mic[20], got[16], gtk[16], gtk_id = 0;
++	uint32_t n = wl_eapol_len;
++	memcpy(e, wl_eapol, n);
++	wl_eapol_len = 0;
++	uint32_t elen = 4u + (e[2] << 8 | e[3]), info = e[EK_INFO] << 8 | e[EK_INFO + 1];
++	uint32_t dlen = e[EK_DATA - 2] << 8 | e[EK_DATA - 1];
++	if (e[1] != 3 || elen > n || elen < EK_DATA || EK_DATA + dlen > elen) {
++		return true;
++	}
++	if (info & 0x8u) {
++		printf("JOAN WLAN: EAPOL pairwise key info %#x while connected (PTK rekey)\n", info);
++		return false;
++	}
++	if ((info & 0x13c0u) != 0x1380u) {              /* group msg 1: encrypted data, secure, MIC, ack */
++		printf("JOAN WLAN: EAPOL key info %#x ignored\n", info);
++		return true;
++	}
++	memcpy(got, e + EK_MIC, 16);
++	bzero(e + EK_MIC, 16);
++	wl_hmac_sha1(wl_ptk, 16, e, elen, NULL, 0, mic);
++	if (memcmp(mic, got, 16) != 0 || memcmp(e + EK_REPLAY, wl_replay, 8) <= 0) {
++		printf("JOAN WLAN: group rekey: MIC mismatch or replayed\n");
++		return true;
++	}
++	if (dlen < 16 || dlen > sizeof(kd) + 8 || !wl_unwrap(wl_ptk + 16, e + EK_DATA, dlen, kd) || !wl_gtk(kd, dlen - 8, gtk, &gtk_id)) {
++		printf("JOAN WLAN: group rekey: no GTK\n");
++		return true;
++	}
++	memcpy(wl_replay, e + EK_REPLAY, 8);
++	bzero(r, sizeof(r));
++	r[0] = 1;
++	r[1] = 3;
++	r[3] = EK_DATA - 4;
++	r[4] = 2;
++	r[EK_INFO] = 0x03;                              /* secure | MIC | group | v2 */
++	r[EK_INFO + 1] = 0x02;
++	memcpy(r + EK_REPLAY, e + EK_REPLAY, 8);
++	wl_hmac_sha1(wl_ptk, 16, r, sizeof(r), NULL, 0, mic);
++	memcpy(r + EK_MIC, mic, 16);
++	bool sent = wl_data_tx(wl_bss.bssid, 0x888e, r, sizeof(r));
++	bool ok = wl_install_key(gtk_id, 1, gtk, e + EK_RSC);
++	printf("JOAN WLAN: group rekey: GTK id %u %s, 2/2 %s\n", gtk_id, ok ? "installed" : "INSTALL FAILED",
++	    sent ? "sent" : "SEND FAILED");
++	bzero(gtk, sizeof(gtk));
++	return true;
++}
++
++/*
++ * Frames from the stack (JoanWLAN::outputPacket): only queued here,
++ * the Wi-Fi thread converts and sends them (wl_run).
++ */
++#define WL_IFQ 64u
++static LCK_GRP_DECLARE(wl_grp, "joan_wlan");
++static LCK_MTX_DECLARE(wl_ifq_mtx, &wl_grp);
++#define wl_ifq_lock (&wl_ifq_mtx)
++static mbuf_t wl_ifq[WL_IFQ];
++static uint32_t wl_ifq_head, wl_ifq_count;
++
++void joan_wlan_output(mbuf_t m);
++
++void
++joan_wlan_output(mbuf_t m)
++{
++	lck_mtx_lock(wl_ifq_lock);
++	if (wl_ifq_count == WL_IFQ || !wl_net_up) {
++		lck_mtx_unlock(wl_ifq_lock);
++		mbuf_freem(m);
++		return;
++	}
++	wl_ifq[(wl_ifq_head + wl_ifq_count++) % WL_IFQ] = m;
++	lck_mtx_unlock(wl_ifq_lock);
++	wl_kick();
++}
++
++/*
++ * Apple80211 requests: IO80211.framework (wifid, Settings) sends
++ * SIOCGA80211/SIOCSA80211 {ifname, type, value, len, data} to the
++ * interface, which hands them here (iokit/Kernel/arm/JoanWLAN.cpp).
++ * iOS 16 layouts (from IO80211.framework's Apple80211GetWithIOCTL): a get
++ * with len 0 returns the value in req_val; SSID is the raw bytes with the
++ * length in req_len; BSSID 6 raw bytes; capabilities a raw bitmap; the
++ * rest {version, ...} as in OpenIntelWireless's apple80211_ioctl.h.
++ * Scan results: one 1164-byte record per SCAN_RESULT get (the macOS 12+
++ * apple80211_scan_result with inline IEs), EIO after the last. A join
++ * (ASSOCIATE, 592 bytes) carries the SSID, maybe a BSSID, and the
++ * passphrase as typed (cipher 10) or the PMK (cipher 6); its outcome is
++ * event ASSOC_DONE plus ASSOCIATE_RESULT. Layouts and conventions checked
++ * against HackiOS (github.com/oosexgang/hackios-xnu-kernel,
++ * bsd/dev/redwood_apple80211.c, APSL 2.0), which answers the same
++ * requests for iOS 16.5. Unknown types: logged (with the caller's
++ * length), EOPNOTSUPP.
++ */
++#define A80211_SSID             1
++#define A80211_CHANNEL          4
++#define A80211_POWERSAVE        5
++#define A80211_BSSID            9
++#define A80211_SCAN_REQ         10
++#define A80211_SCAN_RESULT      11
++#define A80211_CAPS             12
++#define A80211_STATE            13
++#define A80211_PHY_MODE         14
++#define A80211_OP_MODE          15
++#define A80211_RSSI             16
++#define A80211_NOISE            17
++#define A80211_POWER            19
++#define A80211_ASSOCIATE        20
++#define A80211_ASSOCIATE_RESULT 21
++#define A80211_DISASSOCIATE     22
++#define A80211_AUTH_TYPE        2
++#define A80211_HARDWARE_VERSION 44
++#define A80211_SUP_CHANNELS     27
++#define A80211_DRIVER_VERSION   43
++#define A80211_SCAN_REQ_MULTI   86
++#define A80211_CURRENT_NETWORK  103
++#define A80211_HW_CHANNELS      254
++#define A80211_ASR_LEN          0x48c
++#define WL_NOISE_DBM            (-95)
++
++int joan_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len);
++
++/* Channel {version, number, flags (20 MHz, band, active scan on 2.4 GHz)} at w. */
++static void
++wl_a80211_chan(uint32_t *w, uint32_t ch)
++{
++	w[0] = 1;
++	w[1] = ch;
++	w[2] = 0x2u | (ch <= 14 ? 0x8u | 0x80u : 0x10u);
++}
++
++/* apple80211_scan_result of net into r (A80211_ASR_LEN bytes, zeroed). */
++static void
++wl_a80211_asr(uint8_t *r, const struct wl_net *net)
++{
++	int16_t rssi = (int16_t)((int)net->snr + WL_NOISE_DBM), noise = WL_NOISE_DBM, snr = (int16_t)net->snr;
++	r[0] = 1;
++	wl_a80211_chan((uint32_t *)(r + 4), net->ch);
++	memcpy(r + 0x12, &noise, 2);
++	memcpy(r + 0x14, &snr, 2);
++	memcpy(r + 0x16, &rssi, 2);
++	memcpy(r + 0x18, &net->bint, 2);
++	memcpy(r + 0x1a, &net->cap, 2);
++	memcpy(r + 0x1c, net->bssid, 6);
++	r[0x60] = net->ssid_len;
++	memcpy(r + 0x61, net->ssid, net->ssid_len);
++	/* rates (Mbit/s) from the supported / extended rates elements */
++	for (uint32_t o = 0; o + 2 <= net->ie_len && o + 2u + net->ie[o + 1] <= net->ie_len; o += 2u + net->ie[o + 1]) {
++		for (uint32_t i = 0; (net->ie[o] == 1 || net->ie[o] == 50) && i < net->ie[o + 1] && r[0x22] < 15; i++) {
++			uint32_t mbps = (net->ie[o + 2 + i] & 0x7fu) / 2;
++			if (mbps) {
++				memcpy(r + 0x24 + 4 * r[0x22]++, &mbps, 4);
++			}
++		}
++	}
++	memcpy(r + 0x8a, &net->ie_len, 2);
++	memcpy(r + 0x8c, net->ie, net->ie_len);
++}
++
++int
++joan_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
++{
++	static uint8_t seen[2][512];
++	static uint8_t r[A80211_ASR_LEN];
++	static uint32_t w[2 + 3 * 128];
++	uint8_t *b = (uint8_t *)w;
++	uint32_t n = 0;
++	int err = EOPNOTSUPP;
++	bool up = wl_net_up;
++	bzero(w, sizeof(w));
++	w[0] = 1;                                       /* version */
++	if (set) {
++		switch (type) {
++		case A80211_SCAN_REQ:
++		case A80211_SCAN_REQ_MULTI:
++			err = wl_ready && wl_power ? 0 : EBUSY; /* EBUSY: the framework tries again */
++			wl_scan_req = !err;             /* wl_run scans, then posts SCAN_DONE */
++			wl_kick();
++			break;
++		case A80211_ASSOCIATE: {                /* {version, mode, auth, ssid len @12, ssid @16, bssid @48, key len @60, cipher @64, key @72} */
++			static uint8_t a[0x88];
++			uint32_t sl, kl, kc;
++			if (*len < sizeof(a) || (err = copyin(data, a, sizeof(a))) != 0) {
++				err = err ? err : EINVAL;
++				break;
++			}
++			memcpy(&sl, a + 12, 4);
++			memcpy(&kl, a + 60, 4);
++			memcpy(&kc, a + 64, 4);
++			printf("JOAN 80211: join: name of %u bytes, %s BSSID, key of %u bytes, cipher %u\n", sl,
++			    (a[48] | a[49] | a[50] | a[51] | a[52] | a[53]) ? "a given" : "any", kl, kc);
++			err = EINVAL;
++			if (sl && sl <= 32 && ((kc == 10 && kl >= 8 && kl <= 63) || (kc == 6 && kl == 32)) && wl_ready) {
++				lck_mtx_lock(wl_ifq_lock);
++				bzero(&wl_req.ssid, sizeof(wl_req.ssid));
++				wl_req.join = true;
++				wl_req.ssid_len = (uint8_t)sl;
++				memcpy(wl_req.ssid, a + 16, sl);
++				memcpy(wl_req.bssid, a + 48, 6);
++				wl_req.have_pmk = kc == 6;
++				wl_req.pass_len = kc == 10 ? (uint8_t)kl : 0;
++				memcpy(kc == 6 ? wl_req.pmk : wl_req.pass, a + 72, kl);
++				lck_mtx_unlock(wl_ifq_lock);
++				wl_join_result = 0;
++				err = 0;
++				wl_kick();
++			}
++			bzero(a, sizeof(a));
++			break;
++		}
++		case A80211_DISASSOCIATE:
++			lck_mtx_lock(wl_ifq_lock);
++			wl_req.leave = true;
++			lck_mtx_unlock(wl_ifq_lock);
++			wl_kick();
++			err = 0;
++			break;
++		case A80211_POWER:                      /* {version, radios, state[4]} */
++			if (*len < 24 || (err = copyin(data, w, 24)) != 0) {
++				err = err ? err : EINVAL;
++				break;
++			}
++			lck_mtx_lock(wl_ifq_lock);
++			wl_req.power_set = true;
++			wl_req.power_on = w[2] != 0;
++			lck_mtx_unlock(wl_ifq_lock);
++			wl_kick();
++			printf("JOAN 80211: power %s\n", w[2] ? "on" : "off");
++			err = 0;
++			break;
++		}
++	} else {
++		switch (type) {
++		case A80211_SSID:                       /* raw bytes, length in req_len */
++			if (up) {
++				n = (uint32_t)strlen(wl_ssid);
++				memcpy(b, wl_ssid, n);
++				*len = n < *len ? n : *len;
++			}
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_BSSID:                      /* 6 raw bytes */
++			memcpy(b, wl_bss.bssid, 6);
++			n = up ? 6 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_CHANNEL:                    /* {version, channel} */
++			wl_a80211_chan(&w[1], wl_bss.ch);
++			n = up ? 16 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_CAPS: {                     /* raw bitmap (APPLE80211_CAP_*); without WPA2 no WPA2 join is built */
++			static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };   /* AES, AES-CCM, PM, short slot/preamble, WPA2, WME, SGI20 */
++			for (unsigned i = 0; i < sizeof(has); i++) {
++				b[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
++			}
++			n = 13;
++			break;
++		}
++		case A80211_STATE:                      /* value: RUN (4) associated, AUTH (2) joining, else INIT */
++			*val = up ? 4 : wl_joining ? 2 : 0;
++			err = 0;
++			break;
++		case A80211_ASSOCIATE_RESULT:           /* value: the last join's outcome (0 while it runs) */
++			*val = (int32_t)wl_join_result;
++			err = 0;
++			break;
++		case A80211_AUTH_TYPE:                  /* {version, lower (open), upper (WPA2-PSK), extended} */
++			w[1] = 1;
++			w[2] = 8;
++			n = up ? 16 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_OP_MODE:                    /* value: station */
++			*val = 1;
++			err = 0;
++			break;
++		case A80211_POWERSAVE:                  /* value: off */
++			*val = 0;
++			err = 0;
++			break;
++		case A80211_PHY_MODE:                   /* {version, supported (11a/b/g), active} */
++			w[1] = 0x2u | 0x4u | 0x8u;
++			w[2] = up ? (wl_bss.ch <= 14 ? 0x8u : 0x2u) : 0;
++			n = 12;
++			break;
++		case A80211_RSSI:                       /* {version, radios, unit (dBm), rssi[4], aggregate, ext[4], aggregate} */
++		case A80211_NOISE:
++			w[1] = 1;
++			w[3] = w[7] = w[8] = w[12] = (uint32_t)(type == A80211_NOISE ? WL_NOISE_DBM : (int)wl_bss.snr + WL_NOISE_DBM);
++			n = up ? 13 * 4 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_POWER:                      /* {version, radios, state[4]} */
++			w[1] = 1;
++			w[2] = wl_power;
++			n = 6 * 4;
++			break;
++		case A80211_SUP_CHANNELS:               /* {version, count, channel[]}: what wl_scan covers */
++		case A80211_HW_CHANNELS:
++			w[1] = WL_NCHAN;
++			for (unsigned i = 0; i < WL_NCHAN; i++) {
++				uint32_t f = wl_freq(i);
++				wl_a80211_chan(&w[2 + 3 * i], f < 3000 ? (f - 2407) / 5 : (f - 5000) / 5);
++			}
++			n = 8 + 12 * WL_NCHAN;
++			break;
++		case A80211_DRIVER_VERSION:             /* the text alone, 256 bytes */
++		case A80211_HARDWARE_VERSION:
++			bzero(b, 256);
++			strlcpy((char *)b, type == A80211_DRIVER_VERSION ? "joan: WCN3990 (bsd/dev/joan_wlan.c)" : "WCN3990", 256);
++			n = 256;
++			break;
++		case A80211_SCAN_RESULT:                /* next record of the last scan, EIO after the last */
++		case A80211_CURRENT_NETWORK:            /* the joined BSS as a scan record */
++			err = type == A80211_SCAN_RESULT ? EIO : ENXIO;
++			for (uint32_t i = type == A80211_SCAN_RESULT ? wl_scan_next : 0; i < wl_nnets; i++) {
++				if (type == A80211_CURRENT_NETWORK && (!up || memcmp(wl_nets[i].bssid, wl_bss.bssid, 6) != 0)) {
++					continue;
++				}
++				bzero(r, sizeof(r));
++				wl_a80211_asr(r, &wl_nets[i]);
++				if (type == A80211_SCAN_RESULT) {
++					wl_scan_next = i + 1;
++				}
++				err = copyout(r, data, *len < sizeof(r) ? *len : sizeof(r));
++				break;
++			}
++			break;
++		}
++	}
++	if (n) {
++		err = copyout(w, data, n < *len ? n : *len);
++	}
++	if (seen[set ? 1 : 0][type & 0x1ff] < 2 && type != A80211_SCAN_RESULT) {
++		seen[set ? 1 : 0][type & 0x1ff]++;
++		printf("JOAN 80211: %s %u val %d len %u -> %d\n", set ? "set" : "get", type, *val, *len, err);
++	}
++	return err;
++}
++
++static bool wl_join(void);
++static void wl_leave(void);
++static void wl_requests(void);
++
++/*
++ * Link up/down: the interface's link status, then wifid's events (SSID,
++ * BSSID, LINK_CHANGED with its 32-byte data, which IO80211.framework
++ * drops when shorter: {down, rssi, snr, noise, ..., involuntary @16,
++ * reason @20}).
++ */
++static void
++wl_link_changed(bool up, bool involuntary)
++{
++	uint8_t ev[32] = { 0 };
++	int32_t rssi = up ? (int)wl_bss.snr + WL_NOISE_DBM : 0;
++	uint16_t snr = up ? (uint16_t)wl_bss.snr : 0, noise = (uint16_t)WL_NOISE_DBM;
++	uint32_t reason = involuntary ? 4 : 0;
++	wl_net_up = up;
++	joan_wlan_iokit_link(up);
++	ev[0] = !up;
++	memcpy(ev + 4, &rssi, 4);
++	memcpy(ev + 8, &snr, 2);
++	memcpy(ev + 10, &noise, 2);
++	ev[16] = involuntary;
++	memcpy(ev + 20, &reason, 4);
++	joan_wlan_iokit_event(A80211_EV_SSID_CHANGED, NULL, 0);
++	joan_wlan_iokit_event(A80211_EV_BSSID_CHANGED, NULL, 0);
++	joan_wlan_iokit_event(A80211_EV_LINK_CHANGED, ev, sizeof(ev));
++}
++
++/* Connection lost: link down for iOS, rejoin with backoff until it works, wifid asks for something else, or the PCIe link is gone. */
++static void
++wl_rejoin(const char *why)
++{
++	printf("JOAN WLAN: connection lost (%s), rejoining\n", why);
++	wl_link_changed(false, true);
++	sweet_log_kick();
++	/* ponytail: same BSS and channel; an AP that moved channel needs a rescan here. */
++	for (uint32_t ms = 1000; joan_radio_alive(); ms = ms < 16000 ? 2 * ms : 30000) {
++		wl_leave();
++		if (wl_join()) {
++			wl_link_changed(true, false);
++			break;
++		}
++		for (uint32_t t = 0; t < ms && !wl_req.join && !wl_req.leave && !wl_req.power_set; t += 100) {
++			wl_msleep(100);
++		}
++		if (wl_req.join || wl_req.leave || wl_req.power_set) {
++			printf("JOAN WLAN: rejoin stopped: wifid asks for something else\n");
++			wl_leave();
++			break;
++		}
++	}
++	sweet_log_kick();
++}
++
++
++/* Sleep until a frame or request is queued, or it is time to look at the receive rings again. */
++static void
++wl_idle(uint32_t ms)
++{
++	(void)assert_wait_timeout((event_t)&wl_irq_chan, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	if (wl_ifq_count || wl_scan_req || wl_req.join || wl_req.leave || wl_req.power_set) {
++		clear_wait(current_thread(), THREAD_AWAKENED);
++		return;
++	}
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++/*
++ * The data path: queued Ethernet frames out as native-wifi data, received frames go in through
++ * joan_wlan_msdu. Polled: every 1 ms while there is traffic, every 8 ms (not connected: 40 ms) otherwise.
++ */
++
++/*
++ * The data path: queued Ethernet frames out as native-wifi data, received
++ * frames go in through wl_rx_msdu; between them the thread sleeps until
++ * the chip interrupts (wl_idle), or polls every 1 ms without interrupts.
++ */
++static void
++wl_run(void)
++{
++	static uint8_t fr[ETHER_MAX_LEN];
++	uint32_t events = 0, tx = 0, txdrop = 0, rx0 = wl_htt_rx;
++	uint64_t next = wl_ms() + 10000, bmiss = 0;
++	uint32_t bmiss_rx = 0;
++	uint64_t busy = 0;
++	wl_ready = true;
++	printf("JOAN WLAN: ready for iOS\n");
++	for (;;) {
++		if (!joan_radio_alive()) {
++			printf("JOAN WLAN: the modem stopped (tx %u, rx %u): Wi-Fi off until the next start\n", tx, wl_htt_rx - rx0);
++			wl_ready = false;
++			if (wl_net_up) {
++				wl_link_changed(false, true);
++			}
++			sweet_log_kick();
++			return;
++		}
++		if (wl_ms() >= next) {
++			next = wl_ms() + 60000;
++			printf("JOAN WLAN: run: tx %u (drop %u) rx %u, tx out %u, queue %u, %s\n", tx, txdrop, wl_htt_rx - rx0,
++			    (uint16_t)(wl_tx_id - wl_txc_n), wl_ifq_count, wl_net_up ? "connected" : "not connected");
++		}
++		mbuf_t m = NULL;
++		lck_mtx_lock(wl_ifq_lock);
++		if (wl_ifq_count) {
++			m = wl_ifq[wl_ifq_head];
++			wl_ifq_head = (wl_ifq_head + 1) % WL_IFQ;
++			wl_ifq_count--;
++		}
++		lck_mtx_unlock(wl_ifq_lock);
++		if (m) {
++			size_t len = mbuf_pkthdr_len(m);
++			if (len > ETHER_HDR_LEN && len <= sizeof(fr) && mbuf_copydata(m, 0, len, fr) == 0) {
++				if (wl_data_tx(fr, (uint16_t)(fr[12] << 8 | fr[13]), fr + ETHER_HDR_LEN, (uint32_t)(len - ETHER_HDR_LEN))) {
++					tx++;
++				} else {
++					txdrop++;
++				}
++			} else {
++				txdrop++;
++			}
++			mbuf_freem(m);
++		}
++		if (wl_req.join || wl_req.leave || wl_req.power_set) {
++			wl_requests();
++			bmiss = 0;
++		}
++		if (wl_scan_req) {                      /* wifid (Settings) wants fresh results */
++			wl_scan_req = false;
++			if (wl_power) {
++				(void)wl_scan();
++			}
++			joan_wlan_iokit_event(A80211_EV_SCAN_DONE, NULL, 0);
++		}
++		uint8_t eid = wl_htc_poll(0);
++		const char *lost = NULL;
++		if (eid == WL_EP_WMI && wl_msg_len >= 4) {
++			uint32_t ev = le32(wl_msg) & 0xffffffu, flen = 0;
++			const uint8_t *fr = ev == WMI_MGMT_RX_EVTID ? wl_mgmt_frame(&flen) : NULL;
++			if (ev == WMI_PEER_KICKOUT_EVTID) {
++				lost = "kickout";
++			} else if (ev == WMI_ROAM_EVTID && wl_msg_len >= 16 && le32(&wl_msg[12]) == 2 && !bmiss) {
++				bmiss = wl_ms();                /* beacon miss: lost only if nothing arrives for 5 s (as mac80211 probes) */
++				bmiss_rx = wl_htt_rx;
++			} else if (fr && flen >= 26 && (fr[0] == 0xc0 || fr[0] == 0xa0) && memcmp(fr + 10, wl_bss.bssid, 6) == 0 &&
++			    ((fr[4] & 1) || memcmp(fr + 4, wl_mac, 6) == 0)) {
++				printf("JOAN WLAN: %s from the AP, reason %u\n", fr[0] == 0xc0 ? "deauth" : "disassoc", fr[24] | fr[25] << 8);
++				lost = fr[0] == 0xc0 ? "deauth" : "disassoc";
++			}
++			if (wl_noisy(ev) && events++ < 50) {
++				printf("JOAN WLAN: WMI event %#x (%u bytes): %08x %08x %08x %08x\n", ev, wl_msg_len,
++				    wl_msg_len >= 12 ? le32(&wl_msg[8]) : 0, wl_msg_len >= 16 ? le32(&wl_msg[12]) : 0,
++				    wl_msg_len >= 20 ? le32(&wl_msg[16]) : 0, wl_msg_len >= 24 ? le32(&wl_msg[20]) : 0);
++			}
++		}
++		if (bmiss && wl_htt_rx != bmiss_rx) {
++			printf("JOAN WLAN: beacon miss, but frames still arrive: staying\n");
++			bmiss = 0;
++		} else if (bmiss && wl_ms() >= bmiss + 5000) {
++			lost = "beacon miss, nothing received for 5 s";
++		}
++		if (!lost && wl_eapol_len && wl_net_up && !wl_rekey()) {
++			lost = "PTK rekey";
++		}
++		if (lost && wl_net_up) {
++			bmiss = 0;
++			wl_rejoin(lost);
++			continue;
++		}
++		if (m || eid != 0xff) {
++			busy = wl_ms() + 200;
++		} else {
++			wl_idle(wl_ms() < busy ? 1 : wl_net_up ? 8 : 40);
++		}
++	}
++}
++
++/* Undo wl_join in the firmware (vdev down, peer delete, vdev stop) so that it can run again. */
++static void
++wl_leave(void)
++{
++	uint32_t v[3] = { 0, 0, 0 };
++	(void)wl_wmi_simple(WMI_VDEV_DOWN_CMDID, TAG_VDEV_DOWN, v, 1);
++	wl_put_mac(&v[1], wl_bss.bssid);
++	(void)wl_wmi_simple(WMI_PEER_DELETE_CMDID, TAG_PEER_DELETE, v, 3);
++	(void)wl_wmi_simple(WMI_VDEV_STOP_CMDID, TAG_VDEV_STOP, v, 1);
++	if (!wl_wmi_event(WMI_VDEV_STOPPED_EVTID, 1000)) {
++		printf("JOAN WLAN: vdev stop: no event\n");
++	}
++}
++
++/* Join wl_bss: vdev start, peer, auth, assoc, 4-way handshake, peer authorized. */
++static bool
++wl_join(void)
++{
++	uint32_t ch = wl_bss.ch, freq = ch <= 14 ? 2407 + 5 * ch : 5000 + 5 * ch, nr;
++	bool g = ch <= 14;
++	printf("JOAN WLAN: joining: ch %u (%u MHz) snr %u cap %#x\n", ch, freq, wl_bss.snr, wl_bss.cap);
++	wl_eapol_len = 0;
++	wl_step("connect");
++	uint32_t ps[2] = { 0, 0 };                      /* vdev 0: power save off */
++	if (!wl_wmi_simple(WMI_STA_PS_MODE_CMDID, TAG_STA_PS_MODE, ps, 2)) {
++		return false;
++	}
++	uint32_t *w = wl_wmi_begin(WMI_VDEV_START_CMDID, TAG_VDEV_START, 72);
++	w[2] = 100;                                     /* beacon interval, DTIM 1 */
++	w[3] = 1;
++	w = wl_tlv(w + 18, TAG_CHANNEL, 24);
++	w[0] = freq;
++	w[1] = freq;
++	w[3] = g ? 1u : 0u;                             /* MODE_11G / MODE_11A */
++	w[4] = 40u << 8 | 40u << 16;
++	w[5] = 40u << 8;
++	w = wl_tlv(w + 6, TAG_ARRAY_STRUC, 0);
++	if (!wl_wmi_send(w) || !wl_wmi_event(WMI_VDEV_START_RESP_EVTID, 2000)) {
++		printf("JOAN WLAN: vdev start: no response\n");
++		return false;
++	}
++	printf("JOAN WLAN: vdev start: status %u\n", le32(&wl_msg[8 + 12]));
++	uint32_t pc[4] = { 0, 0, 0, 0 };
++	wl_put_mac(&pc[1], wl_bss.bssid);
++	if (!wl_wmi_simple(WMI_PEER_CREATE_CMDID, TAG_PEER_CREATE, pc, 4)) {
++		return false;
++	}
++	for (int i = 0; i < 20; i++) {
++		(void)wl_htc_poll(10);                  /* HTT PEER_MAP */
++	}
++
++	/* Up to 5 rounds of auth + assoc; a deauth first clears the AP's state of an earlier session. */
++	int round = 0;
++	static uint8_t f[256];
++retry:
++	if (round > 0) {
++		uint32_t dn = wl_hdr(f, 0xc0, 0, wl_bss.bssid);
++		f[dn] = 3;                              /* reason: leaving */
++		f[dn + 1] = 0;
++		(void)wl_htt_tx(f, dn + 2, true);
++		wl_msleep(200);
++	}
++	wl_step("auth");
++	const uint8_t *rsp = NULL;
++	uint32_t n = wl_hdr(f, 0xb0, 0, wl_bss.bssid), rl = 0;
++	bzero(f + n, 6);
++	f[n + 2] = 1;                                   /* open system, seq 1 */
++	n += 6;
++	for (int i = 0; i < 3 && !rsp; i++) {
++		if (!wl_htt_tx(f, n, true)) {
++			return false;
++		}
++		rsp = wl_wait_mgmt(0xb0, 500, &rl);
++	}
++	uint32_t st = rsp && rl >= 30 ? (rsp[28] | rsp[29] << 8) : 0xffff;
++	printf("JOAN WLAN: auth: %s status %u (tx completion id %d status %u)\n", rsp ? "response" : "NO RESPONSE", st, wl_txc_id,
++	    wl_txc_status);
++	if (st) {
++		if (++round < 5) {
++			goto retry;
++		}
++		return false;
++	}
++
++	wl_step("assoc");
++	static const uint8_t rates_g[12] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c };
++	static const uint8_t rates_a[8] = { 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
++	const uint8_t *rates = g ? rates_g : rates_a;
++	nr = g ? 12 : 8;
++	n = wl_hdr(f, 0x00, 0, wl_bss.bssid);
++	uint32_t cap = 0x0011u | (g ? (wl_bss.cap & 0x0420u) : 0);     /* ESS, privacy (+ short preamble / slot) */
++	f[n++] = cap & 0xff;
++	f[n++] = (uint8_t)(cap >> 8);
++	f[n++] = 10;                                    /* listen interval */
++	f[n++] = 0;
++	f[n++] = 0;
++	f[n++] = (uint8_t)strlen(wl_ssid);
++	memcpy(f + n, wl_ssid, strlen(wl_ssid));
++	n += strlen(wl_ssid);
++	f[n++] = 1;
++	f[n++] = 8;
++	memcpy(f + n, rates, 8);
++	n += 8;
++	if (g) {
++		f[n++] = 50;                            /* extended supported rates */
++		f[n++] = 4;
++		memcpy(f + n, rates_g + 8, 4);
++		n += 4;
++	}
++	memcpy(f + n, wl_rsn, sizeof(wl_rsn));
++	n += sizeof(wl_rsn);
++	rsp = NULL;
++	for (int i = 0; i < 3 && !rsp; i++) {
++		if (!wl_htt_tx(f, n, true)) {
++			return false;
++		}
++		rsp = wl_wait_mgmt(0x10, 500, &rl);
++	}
++	st = rsp && rl >= 30 ? (rsp[26] | rsp[27] << 8) : 0xffff;
++	uint32_t aid = rsp && rl >= 30 ? (rsp[28] | rsp[29] << 8) & 0x3fffu : 0;
++	printf("JOAN WLAN: assoc: %s status %u aid %u\n", rsp ? "response" : "NO RESPONSE", st, aid);
++	if (st && ++round < 5) {
++		goto retry;
++	}
++	if (st) {
++		return false;
++	}
++	w = wl_wmi_begin(WMI_PEER_ASSOC_CMDID, TAG_PEER_ASSOC, 76);
++	wl_put_mac(w, wl_bss.bssid);
++	w[3] = 1;                                       /* new assoc */
++	w[4] = aid;
++	w[5] = 0x1u | 0x4u;                             /* AUTH, NEED_PTK_4_WAY */
++	w[6] = wl_bss.cap;
++	w[7] = 10;
++	w[12] = 1;                                      /* nss */
++	w[14] = g ? 1u : 0u;                            /* MODE_11G / MODE_11A */
++	w[17] = nr;
++	w = wl_tlv(w + 19, TAG_ARRAY_BYTE, (nr + 3) & ~3u);
++	memcpy(w, rates, nr);
++	w = wl_tlv(w + (nr + 3) / 4, TAG_ARRAY_BYTE, 0);
++	w = wl_tlv(w, TAG_VHT_RATE_SET, 16);
++	if (!wl_wmi_send(w + 4)) {
++		return false;
++	}
++	uint32_t up[4] = { 0, aid, 0, 0 };
++	wl_put_mac(&up[2], wl_bss.bssid);
++	if (!wl_wmi_simple(WMI_VDEV_UP_CMDID, TAG_VDEV_UP, up, 4)) {
++		return false;
++	}
++
++	wl_step("4-way handshake");
++	if (!wl_4way()) {
++		printf("JOAN WLAN: 4-way handshake FAILED (%u MSDUs received)\n", wl_htt_rx);
++		return false;
++	}
++	uint32_t auth[5] = { 0, 0, 0, 3, 1 };           /* peer param AUTHORIZE = 1 */
++	wl_put_mac(&auth[1], wl_bss.bssid);
++	if (!wl_wmi_simple(WMI_PEER_SET_PARAM_CMDID, TAG_PEER_SET_PARAM, auth, 5)) {
++		return false;
++	}
++	printf("JOAN WLAN: CONNECTED (WPA2-PSK, CCMP)\n");
++	return true;
++}
++
++/* The network named in a join request: that BSSID if given, else 2.4 GHz first, then the strongest. */
++static struct wl_net *
++wl_find(const struct wl_req *q)
++{
++	static const uint8_t any[6];
++	struct wl_net *best = NULL;
++	for (uint32_t i = 0; i < wl_nnets; i++) {
++		struct wl_net *n = &wl_nets[i];
++		if (n->ssid_len != q->ssid_len || memcmp(n->ssid, q->ssid, q->ssid_len) != 0 ||
++		    (memcmp(q->bssid, any, 6) != 0 && memcmp(q->bssid, n->bssid, 6) != 0)) {
++			continue;
++		}
++		if (!best || (n->ch <= 14 && best->ch > 14) || ((n->ch <= 14) == (best->ch <= 14) && n->snr > best->snr)) {
++			best = n;
++		}
++	}
++	return best;
++}
++
++/* wifid's requests (wl_req): power, leave, join -- on this thread, outcome as events. */
++static void
++wl_requests(void)
++{
++	struct wl_req q;
++	lck_mtx_lock(wl_ifq_lock);
++	q = wl_req;
++	bzero(&wl_req, sizeof(wl_req));
++	lck_mtx_unlock(wl_ifq_lock);
++	if (q.power_set && q.power_on != wl_power) {
++		/* ponytail: the radio stays powered; off only leaves and refuses scans and joins */
++		wl_power = q.power_on;
++		q.leave = q.leave || !wl_power;
++		printf("JOAN WLAN: radio %s for iOS\n", wl_power ? "on" : "off");
++		joan_wlan_iokit_event(A80211_EV_POWER_CHANGED, NULL, 0);
++	}
++	bool left = false;
++	if ((q.leave || q.join) && wl_net_up) {
++		printf("JOAN WLAN: leaving (asked by wifid)\n");
++		wl_link_changed(false, false);
++		wl_leave();
++		left = true;
++	}
++	if (q.join) {
++		uint32_t res = 2;
++		struct wl_net *n = wl_power ? wl_find(&q) : NULL;
++		if (!n && wl_power) {
++			(void)wl_scan();
++			n = wl_find(&q);
++		}
++		if (n) {
++			memcpy(wl_ssid, q.ssid, q.ssid_len);
++			wl_ssid[q.ssid_len] = 0;
++			bzero(wl_psk, sizeof(wl_psk));
++			memcpy(wl_psk, q.pass, q.pass_len);
++			wl_use_pmk = q.have_pmk;
++			memcpy(wl_pmk_given, q.pmk, sizeof(wl_pmk_given));
++			memcpy(wl_bss.bssid, n->bssid, 6);
++			wl_bss.ch = n->ch;
++			wl_bss.snr = n->snr;
++			wl_bss.cap = n->cap;
++			wl_bss.rsn_len = 0;
++			for (uint32_t o = 0; o + 2 <= n->ie_len && o + 2u + n->ie[o + 1] <= n->ie_len; o += 2u + n->ie[o + 1]) {
++				if (n->ie[o] == 0x30 && n->ie[o + 1] + 2u <= sizeof(wl_bss.rsn)) {
++					wl_bss.rsn_len = n->ie[o + 1] + 2u;
++					memcpy(wl_bss.rsn, n->ie + o, wl_bss.rsn_len);
++				}
++			}
++			wl_bss.found = true;
++			if (!wl_rsn_check()) {
++				printf("JOAN WLAN: join: unsupported security (need WPA2-PSK with CCMP)\n");
++			} else {
++				if (!left) {
++					wl_leave();     /* whatever an earlier (failed) join left in the firmware */
++				}
++				wl_joining = true;
++				if (wl_join()) {
++					res = 1;
++				} else {
++					res = wl_auth_fail ? 21 : 2;
++					wl_leave();
++				}
++				wl_joining = false;
++			}
++		} else {
++			printf("JOAN WLAN: join: network not found\n");
++		}
++		bzero(&q, sizeof(q));
++		printf("JOAN WLAN: join for wifid: result %u\n", res);
++		wl_join_result = res;
++		joan_wlan_iokit_event(A80211_EV_ASSOC_DONE, NULL, 0);
++		if (res == 1) {
++			wl_link_changed(true, false);   /* after ASSOC_DONE, as wifid expects */
++		}
++	}
++	sweet_log_kick();
++}
++
++
++static void
++wl_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	bool found = wl_crypto_selftest() && wl_scan();
++	printf("JOAN WLAN: scan %s\n", found ? "found networks" : "FAILED");
++	sweet_log_kick();
++	wl_run();                                       /* scans, joins and data for iOS */
++	thread_terminate(current_thread());
++}
++
++/* JoanModem.cpp: HTT is configured, the radio is ours. */
++void
++joan_wlan_go(void)
++{
++	thread_t thread;
++	uint8_t mac[6];
++	joan_wlan_address(mac);
++	if (kernel_thread_start(wl_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++void
++joan_wlan_address(uint8_t mac[6])
++{
++	uint32_t id = 0x4a4f414eu;
++	(void)PE_parse_boot_argn("joanmac", &id, sizeof(id));
++	wl_mac[0] = 0x02;
++	wl_mac[1] = 0x56;
++	memcpy(wl_mac + 2, &id, 4);
++	memcpy(mac, wl_mac, 6);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/JoanModem.cpp b/iokit/Kernel/arm/JoanModem.cpp
+index 00b4b16..8deeda0 100644
+--- a/iokit/Kernel/arm/JoanModem.cpp
++++ b/iokit/Kernel/arm/JoanModem.cpp
+@@ -3604,11 +3604,11 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ 		w32(s, 0x800 + 4 * slots[i], (1u << 31) | (sid + i));
+ 		w32(s, 0xC00 + 4 * slots[i], (uint32_t)cb);
+ 	}
+-	STEP("M8: smmu: stream entries written; TLB sync");
+-	w32(s, 0x70, 0);                            /* sTLBGSYNC */
+-	for (uint32_t n = 0; n < 10000 && (r32(s, 0x74) & 1) != 0; n++) {
+-		IODelay(1);
+-	}
++	/*
++	 * No global TLB sync here (sTLBGSYNC/sTLBGSTATUS): it never returns on the V30 (v11 and v17 stopped in it),
++	 * and with translation off there is nothing to invalidate (v18: the radio works without it).
++	 */
++	STEP("M8: smmu: stream entries written");
+ 	uint32_t a = r32(s, 0x800 + 4 * slots[0]), b = r32(s, 0xC00 + 4 * slots[0]);
+ 	bool ok = a == ((1u << 31) | sid) && ((b >> 16) & 3) == 0 && (b & 0xFF) == (uint32_t)cb;
+ 	STEP("M8: smmu: %s CB%d: SMR %08x S2CR %08x -> %s", name, cb, a, b, ok ? "OK" : "NOT as written");
+@@ -3618,7 +3618,7 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ static bool
+ wlan_smmu(bool early)
+ {
+-	int how = 0, late = 0;      /* joansmmu: 0 bypass, 1 context bank; joansmmulate=1: only after WLAN_MODE */
++	int how = 1, late = 0;      /* joansmmu: 0 bypass (the firmware refuses it), 1 context bank; joansmmulate=1: only after WLAN_MODE */
+ 	static bool cb_done;
+ 	(void)PE_parse_boot_argn("joansmmu", &how, sizeof(how));
+ 	(void)PE_parse_boot_argn("joansmmulate", &late, sizeof(late));
+@@ -3687,6 +3687,14 @@ static volatile uint32_t *ce_rri;
+ static uint64_t ce_rri_pa;
+ static bool ce_up;
+ 
++/* joanwifi=11: after the HTT setup bsd/dev/joan_wlan.c's thread owns the copy engines, HTC, WMI and HTT */
++static bool radio_give, radio_owned;
++static volatile bool radio_dead;
++extern "C" void joan_wlan_go(void);
++extern "C" void joan_wlan_wmi(const uint8_t *p, uint32_t len);
++extern "C" void joan_wlan_txdone(uint32_t status, uint32_t n, uint32_t last);
++extern "C" void joan_wlan_msdu(const uint8_t *p, uint32_t len);
++
+ static bool ce_host_rx(uint32_t c) { return ce_attr[c].dst_n != 0 && c != 7; }
+ static bool ce_host_tx(uint32_t c) { return c == 0 || c == 3 || c == 4; }
+ static uint32_t ce_tx_slots(uint32_t c) { return MIN(ce[c].src_n, (uint32_t)TX_SLOTS_MAX); }
+@@ -3826,6 +3834,9 @@ ce_poll(void)
+ 			mb();
+ 			ce_wr(c, DR_WR_IDX, s->dst_wr);
+ 			any = true;
++			if (radio_owned) {
++				return true;                    /* one message at a time */
++			}
+ 		}
+ 	}
+ 	return any;
+@@ -4447,7 +4458,7 @@ htt_configure(const char *why)
+ 	bool c = htt_send(g, sizeof(g));
+ 	LOG("M8: t=%u ms: htt (%s): frag bank %s, rx ring cfg %s (%u bufs), aggr cfg %s", g_ms, why, a ? "ok" : "FAILED",
+ 	    b ? "ok" : "FAILED", HTT_RING_SIZE - 1, c ? "ok" : "FAILED");
+-	if (m9_on) {
++	if (m9_on && !radio_give) {
+ 		scan_start();
+ 	}
+ }
+@@ -4487,8 +4498,19 @@ htt_start(void)
+ static void
+ htt_rx(const uint8_t *p, uint32_t len)
+ {
++	static uint32_t rx_undone, seen;
+ 	uint8_t type = len != 0 ? p[0] : 0xFF;
+ 	htt_msgs++;
++	if (radio_owned && type < 32 && !(seen & (1u << type))) {
++		seen |= 1u << type;
++		LOG("HTT: first message of type %#x, %u bytes", type, len);
++	}
++	if (type == 0x07 && len >= 6 && p[2] != 0 && 4 + 2u * p[2] <= len) {   /* TX_COMPL_IND {status, count, -, ids} */
++		uint16_t last;
++		memcpy(&last, p + 2 + 2 * p[2], 2);
++		joan_wlan_txdone(p[1] & 7u, p[2], last);
++		return;
++	}
+ 	if (type == T2H_VERSION_CONF && len >= 3) {
+ 		LOG("M8: t=%u ms: *** HTT VERSION_CONF %u.%u ***", g_ms, p[2], p[1]);
+ 		if (htt_state == 1) {
+@@ -4508,7 +4530,21 @@ htt_rx(const uint8_t *p, uint32_t len)
+ 				continue;
+ 			}
+ 			htt_msdus++;
+-			htt_post(pa);                       /* recycle: data frames are for later */
++			if (radio_owned) {
++				const uint8_t *b = htt_buf + (pa - htt_buf_pa);
++				uint16_t ml;
++				memcpy(&ml, d + 8, 2);
++				uint32_t att = *(const volatile uint32_t *)(b + 4 * OFF_ATTENTION);
++				if (p[1] & 0x20) {              /* offloaded: {len, peer, vdev, tid, fw_desc}, then the frame */
++					memcpy(&ml, b, 2);
++					joan_wlan_msdu(b + 7, MIN((uint32_t)ml, HTT_BUF_SIZE - 7u));
++				} else if (att & (1u << 31)) {
++					joan_wlan_msdu(b + 4 * OFF_MSDU_PAYLOAD, MIN((uint32_t)ml, HTT_BUF_SIZE - 4u * OFF_MSDU_PAYLOAD));
++				} else if (++rx_undone <= 5) {
++					LOG("HTT: rx descriptor not done (attention %08x, len %u)", att, ml);
++				}
++			}
++			htt_post(pa);                       /* recycle */
+ 		}
+ 		htt_publish();
+ 	}
+@@ -4631,6 +4667,10 @@ wmi_rx(const uint8_t *d, uint32_t len)
+ 	}
+ 	memcpy(&id, d, 4);
+ 	id &= 0xFFFFFF;
++	if (radio_owned) {
++		joan_wlan_wmi(d, len);
++		return;
++	}
+ 	switch (id) {
+ 	case WMI_EV_SERVICE_AVAILABLE: {
+ 		uint16_t tag;
+@@ -4678,16 +4718,141 @@ wmi_rx(const uint8_t *d, uint32_t len)
+ 	}
+ }
+ 
++/*
++ * For bsd/dev/joan_wlan.c. Data frames: ath10k_htt_tx_64: the frame in our pool, its address in the
++ * msdu's entry of the fragment bank (the htt_msdu_ext_desc: 24 bytes of flags, then {address, length}),
++ * TX_FRM with the first 52 bytes at most for the classifier. Management frames: this firmware takes
++ * them as WMI MGMT_TX_SEND (ath10k_wmi_tlv_op_gen_mgmt_tx_send) when it says so, else as TX_FRM.
++ */
++#define SVC_MGMT_TX_WMI     76
++#define CMD_MGMT_TX_SEND    0x7008
++#define TAG_MGMT_TX_CMD     0x1A6
++#define WTX_DATA            32u
++#define WTX_MGMT            4u
++static uint8_t *wtx_va;
++static uint64_t wtx_pa;
++static uint32_t wtx_mgmt;
++
++extern "C" bool joan_radio_poll(void);
++extern "C" bool joan_radio_wmi(const void *data, uint32_t len);
++extern "C" bool joan_radio_data(const uint8_t *fr, uint32_t len, uint16_t slot);
++extern "C" bool joan_radio_mgmt(const uint8_t *fr, uint32_t len);
++extern "C" bool joan_radio_alive(void);
++
++extern "C" bool
++joan_radio_alive(void)
++{
++	return radio_owned && !radio_dead;
++}
++
++extern "C" bool
++joan_radio_poll(void)
++{
++	return !radio_dead && ce_poll();
++}
++
++extern "C" bool
++joan_radio_wmi(const void *data, uint32_t len)
++{
++	if (radio_dead || wmiq_head != wmiq_tail || ep[wmi_eid].credits == 0) {
++		return false;
++	}
++	return htc_send(wmi_eid, data, len);
++}
++
++static bool
++radio_tx_frm(const uint8_t *fr, uint32_t len, uint16_t id, uint32_t buf, bool mgmt)
++{
++	uint8_t m[20 + 52] = {}, *p = m;
++	uint32_t pre = MIN((len + 3) & ~3u, 52u);
++	uint64_t fpa = wtx_pa + buf * 2048ull, frag = fpa;
++	if (radio_dead || len > 2048) {
++		return false;
++	}
++	memcpy(wtx_va + buf * 2048, fr, len);
++	if (!mgmt) {
++		uint8_t *e = htt_bank + HTT_EXT_DESC_SIZE * id;
++		uint32_t lo = (uint32_t)fpa, hi = (uint32_t)((fpa >> 32) & 0xffff) | len << 16;
++		bzero(e, HTT_EXT_DESC_SIZE);
++		memcpy(e + 24, &lo, 4);
++		memcpy(e + 28, &hi, 4);
++		frag = htt_bank_pa + HTT_EXT_DESC_SIZE * id;
++	}
++	*p++ = 1;                                   /* TX_FRM */
++	*p++ = (uint8_t)(1u | (mgmt ? 3u : 1u) << 5);   /* MAC header present; MGMT or NATIVE_WIFI */
++	p = put16(p, (uint16_t)((mgmt ? 17u : 16u) << 6 | 1u << 11));   /* vdev 0, tid, POSTPONED */
++	p = put16(p, (uint16_t)len);
++	p = put16(p, id);
++	p = put64(p, frag);
++	p = put32(p, 0xFFFF);                       /* no peer id */
++	memcpy(p, fr, MIN(len, pre));
++	mb();
++	return htt_send(m, 20 + pre);
++}
++
++extern "C" bool
++joan_radio_data(const uint8_t *fr, uint32_t len, uint16_t slot)
++{
++	return radio_tx_frm(fr, len, slot % WTX_DATA, slot % WTX_DATA, false);
++}
++
++extern "C" bool
++joan_radio_mgmt(const uint8_t *fr, uint32_t len)
++{
++	uint32_t n = wtx_mgmt % WTX_MGMT, buf = WTX_DATA + n;
++	if (!wmi_svc(SVC_MGMT_TX_WMI)) {
++		wtx_mgmt++;
++		return radio_tx_frm(fr, len, (uint16_t)(WTX_DATA + n), buf, true);
++	}
++	uint8_t m[4 + 4 + 28 + 4 + 64] = {}, *p = m;
++	uint64_t fpa = wtx_pa + buf * 2048ull;
++	uint32_t head = MIN((len + 3) & ~3u, 64u);
++	if (radio_dead || len > 2048 || wmiq_head != wmiq_tail || ep[wmi_eid].credits == 0) {
++		return false;
++	}
++	bzero(wtx_va + buf * 2048, 256);
++	memcpy(wtx_va + buf * 2048, fr, len);
++	p = put32(p, CMD_MGMT_TX_SEND);
++	p = wmi_put_tlv(p, TAG_MGMT_TX_CMD, 28);
++	p = put32(p, 0);                            /* vdev */
++	p = put32(p, n);                            /* id, back in the completion */
++	p = put32(p, 0);                            /* the vdev's channel */
++	p = put64(p, fpa);
++	p = put32(p, len);
++	p = put32(p, head);
++	p = wmi_put_tlv(p, TAG_ARRAY_BYTE, head);
++	memcpy(p, fr, MIN(len, head));
++	mb();
++	if (!htc_send(wmi_eid, m, (uint32_t)(p + head - m))) {
++		return false;
++	}
++	wtx_mgmt++;
++	return true;
++}
++
+ /* from the watch loop */
+ static void
+ radio_poll(unsigned ms)
+ {
+ 	(void)ms;
+-	if (!ce_up) {
++	if (!ce_up || radio_owned) {
+ 		return;
+ 	}
+ 	(void)ce_poll();
+ 	htt_poll();
++	if (radio_give && htt_state == 2) {
++		wtx_va = (uint8_t *)pool_alloc((WTX_DATA + WTX_MGMT) * 2048, &wtx_pa);
++		if (wtx_va == NULL) {
++			LOG("M10: no memory for frames");
++			radio_give = false;
++			return;
++		}
++		LOG("M10: t=%u ms: the radio goes to joan_wlan (management frames over %s)", g_ms, wmi_svc(SVC_MGMT_TX_WMI) ? "WMI" : "HTT");
++		mb();
++		radio_owned = true;
++		joan_wlan_go();
++		return;
++	}
+ 	if (scan_started && !scanning && next_scan_ms != 0 && g_ms >= next_scan_ms) {
+ 		next_scan_ms = 0;
+ 		scanning = scan_send_start();
+@@ -4991,6 +5156,7 @@ m4(unsigned watch_s)
+ 					LOG("M4: the modem is up (err-ready)");
+ 				}
+ 				if (sk_last & 1) {
++					radio_dead = true;
+ 					mss_crash_reason(part);
+ 					ok = false;
+ 					break;
+@@ -5008,7 +5174,7 @@ m4(unsigned watch_s)
+ 				}
+ 				ipa_last = v;
+ 			}
+-			unsigned step = glink ? 2 : 10;
++			unsigned step = !glink ? 10 : radio_owned && ms > 60000 ? 20 : 2;
+ 			IOSleep(step);
+ 			ms += step;
+ 		}
+@@ -5051,6 +5217,7 @@ modem_thread(void *arg, wait_result_t wr __unused)
+ 	m7_on = level >= 8;
+ 	m8_on = level >= 9;
+ 	m9_on = level >= 10;
++	radio_give = level >= 11;
+ 	IOSleep(60000);                             /* the core clocks and most of iOS's start first */
+ 	LOG("joanwifi=%d", level);
+ 	if (m7_on) {
+@@ -5078,7 +5245,7 @@ modem_thread(void *arg, wait_result_t wr __unused)
+ 		LOG("M3 failed: stop (the modem may hold the MBA carve-out until a reset)");
+ 		return;
+ 	}
+-	if (level >= 5 && !m4(m9_on ? 900 : m7_on ? 200 : 120)) {
++	if (level >= 5 && !m4(radio_give ? 4000000 : m9_on ? 900 : m7_on ? 200 : 120)) {
+ 		LOG("M4 failed: stop (the carve-outs stay assigned until a reset)");
+ 		return;
+ 	}
+diff --git a/iokit/Kernel/arm/JoanWLAN.cpp b/iokit/Kernel/arm/JoanWLAN.cpp
+new file mode 100644
+index 0000000..5031f8a
+--- /dev/null
++++ b/iokit/Kernel/arm/JoanWLAN.cpp
+@@ -0,0 +1,306 @@
++/*
++ * The V30's WCN3990 Wi-Fi (from ios-sailfish, MIT) as an IOEthernetController, so that iOS's
++ * configd names it (en0 through IONetworkStack) and IPConfiguration runs
++ * DHCP on it. The radio, firmware, association and WPA2 live in
++ * bsd/dev/joan_wlan.c; this class only bridges frames and link state.
++ *
++ * The address is ours, so the interface exists at once, link down; the
++ * radio comes up a minute later (JoanModem.cpp). configd builds the first
++ * network configuration when IOKit goes quiet, with this interface in it.
++ *
++ * For iOS's Wi-Fi stack (wifid, Settings) the interface looks like
++ * Apple's: classes named IO80211Controller / IO80211Interface (configd
++ * and wifid classify by class name), IEEE 802.11 media (IO80211.framework
++ * lists interfaces by SIOCGIFMEDIA type), IO80211InterfaceRole
++ * Infrastructure, and SIOCGA80211/SIOCSA80211 answered by
++ * joan_wlan_a80211(). No IO80211 user client: IO80211.framework falls
++ * back to the ioctls when IOServiceOpen fails.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/network/IOEthernetController.h>
++#include <IOKit/network/IOEthernetInterface.h>
++#include <IOKit/network/IONetworkMedium.h>
++#include <IOKit/network/IOOutputQueue.h>      /* kIOReturnOutputSuccess */
++#include <IOKit/network/IONetworkTypesPrivate.h>        /* kIONetworkInterfaceSubTypeWiFi */
++#include <pexpert/pexpert.h>
++#include <sys/proc.h>
++extern "C" {
++#include <sys/kern_event.h>
++}
++
++/* Apple80211 events (IO80211.framework listens on KEV_VENDOR_APPLE / class 6 / subclass 1). */
++#define KEV_IEEE80211_CLASS     6
++#define KEV_APPLE80211_SUBCLASS 1
++
++/* bsd/dev/joan_wlan.c */
++extern "C" void joan_wlan_address(uint8_t mac[6]);
++extern "C" void joan_wlan_output(mbuf_t m);
++extern "C" int joan_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len);
++
++#define WLAN_SPEED      54000000ULL     /* legacy 11g rates for now */
++#define SIOCSA80211     0x802869c8UL    /* _IOW('i', 200, struct apple80211req) */
++#define SIOCGA80211     0xc02869c9UL    /* _IOWR('i', 201, struct apple80211req) */
++
++struct apple80211req {
++	char     req_if_name[16];
++	int32_t  req_type;
++	int32_t  req_val;
++	uint32_t req_len;
++	uint64_t req_data;      /* user pointer (64-bit callers) */
++};
++
++class IO80211Controller : public IOEthernetController {
++	OSDeclareAbstractStructors(IO80211Controller);
++};
++OSDefineMetaClassAndAbstractStructors(IO80211Controller, IOEthernetController);
++
++class IO80211Interface : public IOEthernetInterface {
++	OSDeclareDefaultStructors(IO80211Interface);
++public:
++	SInt32 performCommand(IONetworkController *ctr, unsigned long cmd, void *arg0, void *arg1) APPLE_KEXT_OVERRIDE;
++	bool setUnitNumber(UInt16 unit) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(IO80211Interface, IOEthernetInterface);
++
++/* IO80211.framework finds the service of an interface by IOInterfaceName (en0); IONetworkStack registers it again after naming. */
++bool
++IO80211Interface::setUnitNumber(UInt16 unit)
++{
++	char name[16];
++	snprintf(name, sizeof(name), "%s%u", getNamePrefix(), unit);
++	setProperty("IOInterfaceName", name);
++	return IOEthernetInterface::setUnitNumber(unit);
++}
++
++SInt32
++IO80211Interface::performCommand(IONetworkController *ctr, unsigned long cmd, void *arg0, void *arg1)
++{
++	static int logged;
++	if ((cmd == SIOCGA80211 || cmd == SIOCSA80211) && arg1) {
++		struct apple80211req *r = (struct apple80211req *)arg1;
++		return joan_wlan_a80211(cmd == SIOCSA80211, (uint32_t)r->req_type, &r->req_val, (user_addr_t)r->req_data,
++		           &r->req_len);
++	}
++	SInt32 ret = IOEthernetInterface::performCommand(ctr, cmd, arg0, arg1);
++	if (logged < 40) {
++		logged++;
++		IOLog("JOAN WLAN: ioctl %#lx from %s -> %d\n", cmd, current_proc() ? proc_best_name(current_proc()) : "?", (int)ret);
++	}
++	return ret;
++}
++
++class JoanWLAN : public IO80211Controller {
++	OSDeclareDefaultStructors(JoanWLAN);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	bool createWorkLoop(void) APPLE_KEXT_OVERRIDE;
++	IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
++	IOReturn enable(IONetworkInterface *netif) APPLE_KEXT_OVERRIDE;
++	IOReturn disable(IONetworkInterface *netif) APPLE_KEXT_OVERRIDE;
++	IOReturn getHardwareAddress(IOEthernetAddress *addr) APPLE_KEXT_OVERRIDE;
++	UInt32 outputPacket(mbuf_t m, void *param) APPLE_KEXT_OVERRIDE;
++	IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
++	IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
++	IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
++	IONetworkInterface *createInterface(void) APPLE_KEXT_OVERRIDE;
++
++	void attach(const uint8_t *mac);
++	void link(bool up);
++	void input(mbuf_t m);
++	void event(uint32_t code, const void *data, uint32_t len);
++private:
++	IOWorkLoop *fLoop;
++	IOEthernetInterface *fNetif;
++	IONetworkMedium *fMedium;
++	IOEthernetAddress fMac;
++};
++OSDefineMetaClassAndStructors(JoanWLAN, IO80211Controller);
++#define super IO80211Controller
++
++static JoanWLAN *gWLAN;
++
++bool
++JoanWLAN::start(IOService *provider)
++{
++	int on = 0;
++	if (!PE_parse_boot_argn("joanwifi", &on, sizeof(on)) || on < 11) {
++		return false;
++	}
++	IOLog("JOAN WLAN: IOEthernetController start\n");
++	if (!super::start(provider)) {
++		IOLog("JOAN WLAN: IONetworkController::start FAILED\n");
++		return false;
++	}
++	OSDictionary *media = OSDictionary::withCapacity(1);
++	fMedium = IONetworkMedium::medium(kIOMediumIEEE80211Auto, WLAN_SPEED);
++	if (!media || !fMedium || !IONetworkMedium::addMedium(media, fMedium) || !publishMediumDictionary(media)) {
++		IOLog("JOAN WLAN: medium dictionary FAILED\n");
++		OSSafeReleaseNULL(media);
++		return false;
++	}
++	media->release();
++	setSelectedMedium(fMedium);     /* SIOCGIFMEDIA's current type: IO80211.framework lists 802.11 interfaces by it */
++	gWLAN = this;
++	uint8_t mac[6];
++	joan_wlan_address(mac);
++	attach(mac);
++	return true;
++}
++
++bool
++JoanWLAN::createWorkLoop(void)
++{
++	fLoop = IOWorkLoop::workLoop();
++	return fLoop != NULL;
++}
++
++IOWorkLoop *
++JoanWLAN::getWorkLoop(void) const
++{
++	return fLoop;
++}
++
++IOReturn
++JoanWLAN::enable(IONetworkInterface *netif __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++JoanWLAN::disable(IONetworkInterface *netif __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++JoanWLAN::getHardwareAddress(IOEthernetAddress *addr)
++{
++	*addr = fMac;
++	return kIOReturnSuccess;
++}
++
++UInt32
++JoanWLAN::outputPacket(mbuf_t m, void *param __unused)
++{
++	joan_wlan_output(m);        /* takes the mbuf */
++	return kIOReturnOutputSuccess;
++}
++
++/* The firmware passes all multicast and broadcast frames of the BSS. */
++IOReturn
++JoanWLAN::setMulticastMode(bool active __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++JoanWLAN::setMulticastList(IOEthernetAddress *addrs __unused, UInt32 count __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++JoanWLAN::setPromiscuousMode(bool active __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IONetworkInterface *
++JoanWLAN::createInterface(void)
++{
++	IO80211Interface *netif = new IO80211Interface;
++	if (netif && !netif->init(this)) {
++		netif->release();
++		return NULL;
++	}
++	/* Before registerService: wifid waits for a service with this role (match notification). */
++	netif->setProperty("IO80211InterfaceRole", "Infrastructure");
++	netif->setInterfaceSubType(kIONetworkInterfaceSubTypeWiFi);     /* ifnet subfamily Wi-Fi (configd, IPConfiguration) */
++	return netif;
++}
++
++/* Publish the interface. */
++void
++JoanWLAN::attach(const uint8_t *mac)
++{
++	if (mac) {
++		memcpy(fMac.bytes, mac, sizeof(fMac.bytes));
++		setLinkStatus(kIONetworkLinkValid, fMedium);
++		if (attachInterface((IONetworkInterface **)&fNetif, true)) {
++			IOLog("JOAN WLAN: IO80211Interface attached\n");
++		} else {
++			IOLog("JOAN WLAN: attachInterface FAILED\n");
++		}
++	}
++}
++
++/* Event data: the interface name (16 bytes), then the payload. */
++void
++JoanWLAN::event(uint32_t code, const void *data, uint32_t len)
++{
++	char name[16] = "";
++	struct kev_msg ev = {};
++	if (!fNetif) {
++		return;
++	}
++	snprintf(name, sizeof(name), "%s%u", fNetif->getNamePrefix(), fNetif->getUnitNumber());
++	ev.vendor_code = KEV_VENDOR_APPLE;
++	ev.kev_class = KEV_IEEE80211_CLASS;
++	ev.kev_subclass = KEV_APPLE80211_SUBCLASS;
++	ev.event_code = code;
++	ev.dv[0].data_length = sizeof(name);
++	ev.dv[0].data_ptr = name;
++	if (len) {
++		ev.dv[1].data_length = len;
++		ev.dv[1].data_ptr = __DECONST(void *, data);
++	}
++	kev_post_msg(&ev);
++}
++
++void
++JoanWLAN::link(bool up)
++{
++	setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, fMedium,
++	    up ? WLAN_SPEED : 0);
++	IOLog("JOAN WLAN: link %s\n", up ? "up" : "down");
++}
++
++void
++JoanWLAN::input(mbuf_t m)
++{
++	if (fNetif) {
++		fNetif->inputPacket(m);
++	} else {
++		mbuf_freem(m);
++	}
++}
++
++/* For bsd/dev/joan_wlan.c */
++extern "C" void
++joan_wlan_iokit_link(bool up)
++{
++	if (gWLAN) {
++		gWLAN->link(up);
++	}
++}
++
++extern "C" void
++joan_wlan_iokit_event(uint32_t code, const void *data, uint32_t len)
++{
++	if (gWLAN) {
++		gWLAN->event(code, data, len);
++	}
++}
++
++extern "C" void
++joan_wlan_iokit_input(mbuf_t m)
++{
++	if (gWLAN) {
++		gWLAN->input(m);
++	} else {
++		mbuf_freem(m);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 9b14268..8dd0b57 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -87,6 +87,18 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetGPU;"
+     "   },"
++    "   {"
++    "     'IOClass'         = IONetworkStack;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOMatchCategory' = IONetworkStack;"
++    "   },"
++    "   {"
++    "     'IOClass'         = JoanWLAN;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOMatchCategory' = JoanWLAN;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 7613d9b..f92a790 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -57,6 +57,16 @@ COMP_SUBDIRS = \
+ 
+ %MACHDEP
+ 
++# Apple IONetworkingFamily (staged into iokit/IOKit/network): built as
++# Apple builds the kext (__PRIVATE_SPI__), with the private BSD headers
++# (net/dlil.h -> net/classq) from the source tree.
++JOAN_NET_FILES = IOEthernetController IOEthernetInterface IOKernelDebugger \
++	IOMbufMemoryCursor IONetworkController IONetworkData IONetworkInterface \
++	IONetworkMedium IONetworkStack IONetworkUserClient IOOutputQueue IOPacketQueue
++$(foreach f,$(JOAN_NET_FILES),$(eval $(f).cpo_CFLAGS_ADD += -D__PRIVATE_SPI__))
++$(foreach f,$(JOAN_NET_FILES),$(eval $(f).cpo_INCFLAGS = -I$(SRCROOT)/bsd -I$(SRCROOT)/iokit/IOKit/network))
++JoanWLAN.cpo_CFLAGS_ADD += -D__PRIVATE_SPI__
++
+ #
+ # Diagnostic opt-outs.  We need to make this list empty.
+ #
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index e2927bd..9aa0379 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -18,6 +18,21 @@ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitc
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/JoanModem.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
++
++# Apple IONetworkingFamily-170.140.2, staged by xnu/patches/0175-stage-ionetworking.sh
++iokit/IOKit/network/IOEthernetController.cpp                     optional iokitcpp
++iokit/IOKit/network/IOEthernetInterface.cpp                      optional iokitcpp
++iokit/IOKit/network/IOKernelDebugger.cpp                         optional iokitcpp
++iokit/IOKit/network/IOMbufMemoryCursor.cpp                       optional iokitcpp
++iokit/IOKit/network/IONetworkController.cpp                      optional iokitcpp
++iokit/IOKit/network/IONetworkData.cpp                            optional iokitcpp
++iokit/IOKit/network/IONetworkInterface.cpp                       optional iokitcpp
++iokit/IOKit/network/IONetworkMedium.cpp                          optional iokitcpp
++iokit/IOKit/network/IONetworkStack.cpp                           optional iokitcpp
++iokit/IOKit/network/IONetworkUserClient.cpp                      optional iokitcpp
++iokit/IOKit/network/IOOutputQueue.cpp                            optional iokitcpp
++iokit/IOKit/network/IOPacketQueue.cpp                            optional iokitcpp
++iokit/Kernel/arm/JoanWLAN.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
