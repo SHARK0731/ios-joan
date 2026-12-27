@@ -907,10 +907,10 @@ index 18c2ff6..1bde5e3 100644
  	return 0;
 diff --git a/iokit/Kernel/arm/JoanAudio.cpp b/iokit/Kernel/arm/JoanAudio.cpp
 new file mode 100644
-index 0000000..afbc213
+index 0000000..4485f73
 --- /dev/null
 +++ b/iokit/Kernel/arm/JoanAudio.cpp
-@@ -0,0 +1,2701 @@
+@@ -0,0 +1,2716 @@
 +/*
 + * LG V30 (joan, MSM8998): sound through the ADSP, a port of ios-taimen's TaimenAudio.cpp (MIT, its
 + * docs/taimen-audio-plan.md) to this phone. Boot-arg joanaudio=N runs the stages 1 through N
@@ -3499,6 +3499,21 @@ index 0000000..afbc213
 +	/* the device first: mediaserverd's plug-in opens it when the HAL starts, long before the ADSP */
 +	if (level >= 9) {
 +		(void)audio_dev_init();
++	}
++	/* joanaudiodev=1: the device alone, for the emulator: what iOS writes is counted and dropped */
++	int devonly = 0;
++	(void)PE_parse_boot_argn("joanaudiodev", &devonly, sizeof(devonly));
++	if (devonly != 0) {
++		uint64_t said = 0;
++		while (ring != NULL) {
++			ring_r = ring_w;
++			if (frames_in != said) {
++				LOG("9: device only: %llu frames in", frames_in);
++				said = frames_in;
++			}
++			IOSleep(500);
++		}
++		return;
 +	}
 +	if (level >= 1 && !stage1()) {
 +		return;
