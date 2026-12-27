@@ -1,0 +1,181 @@
+diff --git a/bsd/dev/joan_input.c b/bsd/dev/joan_input.c
+index 78964e1..562f274 100644
+--- a/bsd/dev/joan_input.c
++++ b/bsd/dev/joan_input.c
+@@ -78,8 +78,8 @@ static u64 obs_map(int per){for(int n=0;n<512;n++){u32 r=*(volatile u32*)(S->cor
+ bool joan_pmic_read(u32 ppid,u8 addr,u8*out);
+ bool
+ joan_pmic_read(u32 ppid,u8 addr,u8*out){
+-	static struct{u32 ppid;u64 va;}m[8];static u64 core;int i; if(!core&&!(core=ml_io_map(0x0800f000,0x1000)))return false;
+-	for(i=0;i<8&&m[i].va&&m[i].ppid!=ppid;i++); if(i==8)return false;
++	static struct{u32 ppid;u64 va;}m[16];static u64 core;int i; if(!core&&!(core=ml_io_map(0x0800f000,0x1000)))return false;
++	for(i=0;i<16&&m[i].va&&m[i].ppid!=ppid;i++); if(i==16)return false;
+ 	if(!m[i].va){int n;for(n=0;n<512;n++)if((*(volatile u32*)(core+0x800+4*n)>>8&0xfff)==ppid)break; if(n==512)return false; m[i].ppid=ppid;m[i].va=ml_io_map(0x09400000ul+0x8000ul*n,0x1000);if(!m[i].va)return false;}
+ 	for(int t=0;t<3;t++){int v=obs_rd(m[i].va,addr);if(v>=0){*out=(u8)v;return true;}} return false; }
+ /* sweet_gpu.c: the GFX rail (PM8005 S1, ppid 0x514). One-byte write through the peripheral's own channel (Linux
+@@ -99,6 +99,17 @@ sweet_pmic_write(unsigned short ppid,u8 addr,u8 val){
+ 	for(int i=0;i<1000;i++){u32 s=*(volatile u32*)(ch+8);if(s&1){ok=!(s&0xe);break;}udelay(1);}
+ 	if(!ok)printf("JOAN PMIC: write ppid %#x addr %#x = %#x failed\n",ppid,addr,val);
+ 	return ok; }
++/* The date for iOS: the PM8998 RTC (0x6048..4b, seconds since LG set it going; read only) + boot-arg joanrtc
++ * (the difference, measured once in the recovery), never before joanepoch (the day the image was made). */
++u32 joan_rtc_epoch(void);
++u32
++joan_rtc_epoch(void){
++	u32 off=0,ep=0,v=0,w=1; u8 b; bool ok=true;
++	PE_parse_boot_argn("joanrtc",&off,sizeof(off)); PE_parse_boot_argn("joanepoch",&ep,sizeof(ep));
++	for(int t=0;t<4&&ok&&v!=w;t++){w=v;v=0;for(int i=0;i<4;i++){if(!joan_pmic_read(0x060,(u8)(0x48+i),&b)){ok=false;break;}v|=(u32)b<<(8*i);} if(t==0)w=v+1;}
++	static bool said; if(!said){said=true;printf("JOAN RTC: counter %u %s, joanrtc %u joanepoch %u\n",v,ok?"ok":"NOT READ",off,ep);}
++	if(ok&&off&&v+off>=ep)return v+off;
++	return ep; }
+ int joan_display_off;
+ static void T(void*c,int f,int d,int x,int y){
+ 	/* panel 1440x2880 -> 1125x2436 image scaled to the whole panel (blit.c); sweet_hid_touch adds (22,18) itself */
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 7a32a23..8efd6f7 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -390,10 +390,18 @@ IOPlatformExpert::sleepKernel(void)
+ #endif
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" uint32_t joan_rtc_epoch(void);       /* bsd/dev/joan_input.c */
++#endif
++
+ long
+ IOPlatformExpert::getGMTTimeOfDay(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	return (long)joan_rtc_epoch();
++#else
+ 	return 0;
++#endif
+ }
+ 
+ void
+diff --git a/iokit/Kernel/arm/JoanModem.cpp b/iokit/Kernel/arm/JoanModem.cpp
+index 00727e1..00b4b16 100644
+--- a/iokit/Kernel/arm/JoanModem.cpp
++++ b/iokit/Kernel/arm/JoanModem.cpp
+@@ -1223,7 +1223,7 @@ static unsigned q_srv_count, g_rx_msgs, g_tx_msgs, q_resumes;
+ static unsigned g_ms;                           /* watch time, for the log */
+ static bool m6_on, q_announced, m7_on, m8_on, m9_on;
+ static bool ce_start(void);
+-static bool wlan_smmu(void);
++static bool wlan_smmu(bool early);
+ static void radio_poll(unsigned ms);
+ static void wlfw_arrive(uint32_t node, uint32_t port);
+ static void wlfw_rx(const uint8_t *d, uint32_t len);
+@@ -3274,7 +3274,7 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+ 			w_mission = true;
+ 			w_step = "WLAN on (mission mode)";
+ 			/* the SMMU stream only now: if programming it stalls this CPU, M7's result is logged */
+-			if (m8_on && !wlan_smmu()) {
++			if (m8_on && !wlan_smmu(false)) {
+ 				LOG("M8: no SMMU stream for the WLAN: M8/M9 off");
+ 				m8_on = m9_on = false;
+ 			}
+@@ -3476,6 +3476,67 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
+ /* A log line that is on the storage before the next register access: a stalled access stops the phone. */
+ extern "C" void sweet_log_flush(void);
+ #define STEP(fmt, ...) do { LOG(fmt, ##__VA_ARGS__); sweet_log_flush(); IOSleep(120); } while (0)
++/* from here on every line goes to the storage at once: any new register block may stall the phone */
++#undef LOG
++#define LOG(fmt, ...) do { IOLog("JOAN WIFI: " fmt "\n", ##__VA_ARGS__); sweet_log_flush(); } while (0)
++
++/*
++ * The WLAN's two streams straight through (S2CR type BYPASS): no context bank is touched at all, which is
++ * where v11 stopped. The copy engines use physical addresses either way. Some Qualcomm firmware turns a
++ * bypass entry into a fault entry, so it is read back; then the context bank (joansmmu=1) is the way.
++ */
++static uint32_t smmu_slot[2];
++
++static bool
++smmu_bypass_check(volatile uint8_t *s, const char *when)
++{
++	bool ok = true;
++	for (uint32_t i = 0; i < 2; i++) {
++		uint32_t a = r32(s, 0x800 + 4 * smmu_slot[i]), b = r32(s, 0xC00 + 4 * smmu_slot[i]);
++		bool good = a == ((1u << 31) | (WLAN_SID + i)) && ((b >> 16) & 3) == 1;
++		STEP("M8: smmu: %s: SMR%u %08x S2CR %08x -> %s", when, smmu_slot[i], a, b, good ? "bypass OK" : "NOT bypass");
++		ok = ok && good;
++	}
++	STEP("M8: smmu: sGFSR %08x sGFSYNR0 %08x sGFSYNR1 %08x", r32(s, 0x48), r32(s, 0x50), r32(s, 0x54));
++	return ok;
++}
++
++static bool
++smmu_bypass(void)
++{
++	static volatile uint8_t *s;
++	if (s != NULL) {
++		return smmu_bypass_check(s, "still there");
++	}
++	s = (volatile uint8_t *)ml_io_map(SMMU_PA, SMMU_SIZE);
++	if (s == NULL) {
++		return false;
++	}
++	STEP("M8: smmu: bypass entries; reading sCR0");
++	uint32_t id0 = r32(s, 0x20), nsmr = MIN(id0 & 0xFF, 32u), got = 0;
++	STEP("M8: smmu: sCR0 %08x ID0 %08x ID1 %08x", r32(s, 0x0), id0, r32(s, 0x24));
++	for (uint32_t i = 0; i < nsmr; i++) {
++		uint32_t smr = r32(s, 0x800 + 4 * i);
++		STEP("M8: smmu: SMR%u %08x S2CR %08x", i, smr, r32(s, 0xC00 + 4 * i));
++		if ((smr >> 31) != 0 && smmu_sid_match(smr, WLAN_SID, WLAN_SID_MASK)) {
++			LOG("M8: smmu: SMR%u already matches the WLAN", i);
++		} else if ((smr >> 31) == 0 && got < 2) {
++			smmu_slot[got++] = i;
++		}
++	}
++	if (got < 2) {
++		LOG("M8: smmu: no free SMR");
++		s = NULL;
++		return false;
++	}
++	for (uint32_t i = 0; i < 2; i++) {
++		STEP("M8: smmu: writing S2CR%u", smmu_slot[i]);
++		w32(s, 0xC00 + 4 * smmu_slot[i], 1u << 16);
++		STEP("M8: smmu: writing SMR%u", smmu_slot[i]);
++		w32(s, 0x800 + 4 * smmu_slot[i], (1u << 31) | (WLAN_SID + i));
++	}
++	return smmu_bypass_check(s, "written");
++}
+ 
+ /*
+  * V30: boot v11 stopped here with context bank 4 (the Pixel's choice, clear of banks 0-3). LG's kernel
+@@ -3555,9 +3616,22 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
+ }
+ 
+ static bool
+-wlan_smmu(void)
++wlan_smmu(bool early)
+ {
+-	return smmu_identity(WLAN_SID, WLAN_SID_MASK, "WLAN");
++	int how = 0, late = 0;      /* joansmmu: 0 bypass, 1 context bank; joansmmulate=1: only after WLAN_MODE */
++	static bool cb_done;
++	(void)PE_parse_boot_argn("joansmmu", &how, sizeof(how));
++	(void)PE_parse_boot_argn("joansmmulate", &late, sizeof(late));
++	if (early && late) {
++		return true;
++	}
++	if (how == 0) {
++		return smmu_bypass();
++	}
++	if (!cb_done) {
++		cb_done = smmu_identity(WLAN_SID, WLAN_SID_MASK, "WLAN");
++	}
++	return cb_done;
+ }
+ 
+ /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
+@@ -4997,6 +5071,9 @@ modem_thread(void *arg, wait_result_t wr __unused)
+ 	if (m7_on) {
+ 		w_rails();                              /* before the modem boots (flame lesson 6) */
+ 	}
++	if (m8_on) {
++		(void)wlan_smmu(true);                  /* before anything uses the WLAN: LG attaches it at probe */
++	}
+ 	if (level >= 4 && !m3()) {
+ 		LOG("M3 failed: stop (the modem may hold the MBA carve-out until a reset)");
+ 		return;
