@@ -1,1 +1,1 @@
-tools/sweetgl is from https://github.com/JeyKul/ios-taimen (MIT, LICENSE here); added: the iOS 16.5 shared cache entry in eagl.c. The Adreno driver in xnu/patches/0093 comes from the same project.
+tools/sweetgl is from https://github.com/JeyKul/ios-taimen (LICENSE here); added: the iOS 16.5 shared cache entry in eagl.c. The Adreno driver in xnu/patches/0093 comes from the same project.

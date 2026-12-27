@@ -19,5 +19,11 @@ jobs:
             -framework CoreFoundation -framework SystemConfiguration
           codesign -f -s - --entitlements netsvcd-ents.plist out/netsvcd
           codesign -d --entitlements - out/netsvcd; shasum -a 256 out/netsvcd
+          # the HAL plug-in for mediaserverd's speaker (RedwoodAudio/README.md; HackiOS, MIT)
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -bundle -framework CoreFoundation \
+            -o out/RedwoodAudio RedwoodAudio/audio_plugin.c
+          codesign -f -s - out/RedwoodAudio
+          cp RedwoodAudio/audio_plugin.plist out/RedwoodAudio.plist
+          shasum -a 256 out/RedwoodAudio
       - uses: actions/upload-artifact@v4
         with: { name: phone-tools, path: tools/phone/out/ }
