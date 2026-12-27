@@ -518,7 +518,7 @@ index 0000000..6b62bac
 +#endif
 diff --git a/bsd/dev/joan_tfa9872.c b/bsd/dev/joan_tfa9872.c
 new file mode 100644
-index 0000000..03036a9
+index 0000000..e8c269a
 --- /dev/null
 +++ b/bsd/dev/joan_tfa9872.c
 @@ -0,0 +1,363 @@
@@ -673,7 +673,7 @@ index 0000000..03036a9
 +			continue;
 +		}
 +		/* the lock, key and one-time registers are no business of a settings file */
-+		if (op.reg == 0x0f || op.reg >= 0xa0 || tfa_nops >= TFA_OPS) {
++		if (op.reg == 0x0f || (op.reg & 0xf0) == 0xa0 || op.reg >= 0xe0 || tfa_nops >= TFA_OPS) {
 +			LOG("setting of register %#x left out", op.reg);
 +			continue;
 +		}
