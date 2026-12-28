@@ -62,6 +62,15 @@ def fix(name, old, new):
         raise SystemExit(f'IONetworkingFamily source changed: {name}')
     f.write_text(text.replace(old, new), errors='surrogateescape')
 
+# The kernel is built with XNU_KERN_EVENT_DATA_IS_VLA: kern_event_msg ends before event_data there, so the
+# family needs a field of its own. Without it the link message is 4 bytes short and configd drops it:
+# iOS never learns that Wi-Fi is connected and never asks for an address.
+fix('IONetworkInterface.cpp',
+    '        kern_event_msg  header;\n        uint32_t        unit;\n',
+    '        kern_event_msg  header;\n        uint32_t        family;\n        uint32_t        unit;\n')
+fix('IONetworkInterface.cpp',
+    'event.header.event_data[0]',
+    'event.family')
 fix('IOMbufMemoryCursor.cpp',
     '__BEGIN_DECLS\n#include <IOKit/assert.h>\n\n#include <sys/param.h>\n#include <sys/mbuf.h>\n',
     '#include <IOKit/assert.h>\n#include <sys/param.h>\n#include <sys/mbuf.h>\n__BEGIN_DECLS\n')
