@@ -1,0 +1,386 @@
+diff --git a/bsd/dev/joan_clock.c b/bsd/dev/joan_clock.c
+index e686eee..bb50620 100644
+--- a/bsd/dev/joan_clock.c
++++ b/bsd/dev/joan_clock.c
+@@ -9,6 +9,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <kern/processor.h>
+ #include <os/atomic_private.h>
+ #include <kern/kalloc.h>
+@@ -289,6 +290,9 @@ joan_gold_watch(void)
+ extern bool sweet_rpm_clk_scaling(void);
+ extern bool sweet_rpm_clk(uint32_t type, uint32_t id, uint32_t khz);
+ bool joan_rpm_scaled;
++extern int joan_display_off;
++extern int joan_batt(int bit);
++static uint32_t ddr_khz;                /* the vote with the display on, 0: none */
+ 
+ static uint64_t
+ joan_copy_mbs(void)
+@@ -326,6 +330,7 @@ joan_ddr(void)
+ 	uint64_t before = joan_copy_mbs();
+ 	joan_rpm_scaled = sweet_rpm_clk_scaling();
+ 	bool ok = joan_rpm_scaled && sweet_rpm_clk(0x326b6c63u, 0, (uint32_t)ddr * 1000u);   /* clk2 0: bimc */
++	ddr_khz = ok ? (uint32_t)ddr * 1000u : 0;
+ 	IOSleep(50);
+ 	printf("JOAN DDR: %d MHz vote %s; copy %llu -> %llu MB/s\n", ddr, ok ? "ok" : "FAILED", before, joan_copy_mbs());
+ }
+@@ -372,9 +377,35 @@ joan_clock_thread(__unused void *arg, __unused wait_result_t wr)
+ 		printf("JOAN SCHED: gold cpus 4-7 at %u MHz, first choice with joanamp=1\n", (unsigned)tg_mhz);
+ 	}
+ 	joan_ddr();
+-	while (tg_mhz != 0) {
++	/*
++	 * joanbatt: 10 s after the display goes off, DDR down to 681 MHz (a msm8998 bus table rate) and the gold
++	 * cores no longer first choice; both back as soon as the display comes on (SweetFramebuffer wakes us).
++	 */
++	bool low = false;
++	unsigned off_ticks = 0, said = 0;
++	while (tg_mhz != 0 || (ddr_khz != 0 && joan_batt(2))) {
+ 		joan_gold_watch();
+-		IOSleep(2000);
++		off_ticks = joan_display_off ? off_ticks + 1 : 0;
++		bool want = off_ticks > 5 && joan_batt(2 | 4);
++		if (want != low) {
++			low = want;
++			if (joan_batt(2) && ddr_khz != 0) {
++				(void)sweet_rpm_clk(0x326b6c63u, 0, low ? 681000u : ddr_khz);
++			}
++			if (said < 40) {
++				said++;
++				printf("JOAN BATT: display %s: DDR and cores %s\n", low ? "off" : "on", low ? "slow" : "fast");
++			}
++		}
++		if (joan_batt(4)) {
++			os_atomic_store(&joan_fast_map, !low && tg_mhz != 0 ? 0xf0ull : 0ull, relaxed);
++		}
++		(void)assert_wait_timeout((event_t)&joan_display_off, THREAD_UNINT, 2000, NSEC_PER_MSEC);
++		if (low && !joan_display_off) {
++			clear_wait(current_thread(), THREAD_AWAKENED);  /* it came on meanwhile */
++			continue;
++		}
++		(void)thread_block(THREAD_CONTINUE_NULL);
+ 	}
+ }
+ 
+diff --git a/bsd/dev/joan_input.c b/bsd/dev/joan_input.c
+index 562f274..3e019e3 100644
+--- a/bsd/dev/joan_input.c
++++ b/bsd/dev/joan_input.c
+@@ -111,12 +111,17 @@ joan_rtc_epoch(void){
+ 	if(ok&&off&&v+off>=ep)return v+off;
+ 	return ep; }
+ int joan_display_off;
++/* joanbatt=MASK, battery saving: 1 GPU clock and rail down when idle, 2 DDR down with the display off,
++ * 4 silver cores first with the display off, 8 Wi-Fi power save with the display off, 16 fewer polls. */
++int joan_batt(int bit);
++int
++joan_batt(int bit){static int m=-1; if(m<0){int v=0;(void)PE_parse_boot_argn("joanbatt",&v,sizeof(v));m=v;} return m&bit;}
+ static void T(void*c,int f,int d,int x,int y){
+ 	/* panel 1440x2880 -> 1125x2436 image scaled to the whole panel (blit.c); sweet_hid_touch adds (22,18) itself */
+ 	if(d)sweet_hid_touch(f,1,x*25/32-22,y*203/240-18);else sweet_hid_touch(f,0,0,0); if(d&&S->n<6){S->n++;printf("JOAN TOUCH: finger %d at panel %d,%d\n",f,x,y);}}
+ static NOINL void run(void){
+ 	int ready=0,pwr=0,dn=0,up=0,tick=0,bad=0,down=0;
+-	int id=ftm4_init(&ready); printf("JOAN TOUCH: FTM4 id %x ready %x int %d\n",id,ready,in(G_INT));
++	int calm=0; int id=ftm4_init(&ready); printf("JOAN TOUCH: FTM4 id %x ready %x int %d\n",id,ready,in(G_INT));
+ 	int k0=obs_rd(S->obs_pon,0x10),g0=obs_rd(S->obs_gpio,8); printf("JOAN KEYS: pon %x gpio6 %x\n",k0,g0);
+ 	int gidle=g0&1;
+ 	for(;;){
+@@ -124,7 +129,8 @@ static NOINL void run(void){
+ 		if((tick&3)==0||joan_display_off){
+ 			int k=obs_rd(S->obs_pon,0x10); if(k>=0){if((k&1)!=pwr){pwr=k&1;sweet_hid_key(0,pwr);}if((k>>1&1)!=dn){dn=k>>1&1;sweet_hid_key(2,dn);}}
+ 			int g=obs_rd(S->obs_gpio,8); if(g>=0&&((g&1)!=gidle)!=up){up=!up;sweet_hid_key(1,up);} }
+-		tick++;(void)down;IOSleep(joan_display_off?40:down>0?6:10);
++		tick++;calm=down>0?0:calm<1000?calm+1:calm;
++		IOSleep(joan_display_off?(joan_batt(16)?60:40):down>0?6:(calm>=500&&joan_batt(16))?16:10);
+ 	}}
+ static NOINL void joan_input_thread(void*a,wait_result_t w){
+ 	struct st s; (void)a;(void)w; S=&s; s.n=0;
+diff --git a/bsd/dev/joan_wlan.c b/bsd/dev/joan_wlan.c
+index 1e96746..437a75b 100644
+--- a/bsd/dev/joan_wlan.c
++++ b/bsd/dev/joan_wlan.c
+@@ -316,6 +316,9 @@ static volatile bool wl_ready, wl_power = true, wl_joining;    /* wl_run is runn
+ static volatile uint32_t wl_join_result;        /* ASSOCIATE_RESULT: 0 running, 1 joined, 21 wrong key, 2 failed */
+ static bool wl_use_pmk, wl_auth_fail;           /* the join's key is wl_pmk_given; its 4-way handshake got no msg 3 */
+ static uint8_t wl_pmk_given[32];
++extern int joan_display_off;
++extern int joan_batt(int bit);
++static bool wl_ps_on;                           /* firmware power save (joanbatt 8) */
+ static int wl_irq_chan;                         /* the Wi-Fi thread sleeps here between interrupts (wl_idle) */
+ #define wl_kick()       thread_wakeup(&wl_irq_chan)     /* work for the thread: frames, wifid's requests */
+ 
+@@ -1436,7 +1439,8 @@ wl_run(void)
+ 	uint64_t next = wl_ms() + 10000, bmiss = 0;
+ 	uint32_t bmiss_rx = 0;
+ 	uint64_t busy = 0;
+-	uint32_t fast = 0;
++	uint32_t fast = 0, ps_said = 0;
++	uint64_t dark = 0;                              /* since when the display is off */
+ 	wl_ready = true;
+ 	printf("JOAN WLAN: ready for iOS\n");
+ 	for (;;) {
+@@ -1490,6 +1494,22 @@ wl_run(void)
+ 			}
+ 			joan_wlan_iokit_event(A80211_EV_SCAN_DONE, NULL, 0);
+ 		}
++		/* joanbatt 8: the chip sleeps between beacons 15 s after the display goes off, as ath10k's PS does */
++		if (!joan_display_off) {
++			dark = 0;
++		} else if (dark == 0) {
++			dark = wl_ms();
++		}
++		bool ps = joan_batt(8) && wl_net_up && dark != 0 && wl_ms() - dark > 15000;
++		if (wl_net_up && ps != wl_ps_on) {
++			uint32_t v[2] = { 0, ps };
++			bool ok = wl_wmi_simple(WMI_STA_PS_MODE_CMDID, TAG_STA_PS_MODE, v, 2);
++			wl_ps_on = ps;
++			if (ps_said < 40) {
++				ps_said++;
++				printf("JOAN WLAN: power save %s%s\n", ps ? "on" : "off", ok ? "" : ": NOT sent");
++			}
++		}
+ 		uint8_t eid = wl_htc_poll(0);
+ 		const char *lost = NULL;
+ 		if (eid == WL_EP_WMI && wl_msg_len >= 4) {
+@@ -1528,7 +1548,7 @@ wl_run(void)
+ 		if (m || eid != 0xff) {
+ 			busy = wl_ms() + 200;
+ 		} else {
+-			wl_idle(wl_ms() < busy ? 1 : wl_net_up ? 8 : 40);
++			wl_idle(wl_ms() < busy ? 1 : !wl_net_up ? 40 : joan_display_off && joan_batt(16) ? 30 : 8);
+ 		}
+ 	}
+ }
+@@ -1566,6 +1586,7 @@ wl_join(void)
+ 	printf("JOAN WLAN: joining: ch %u (%u MHz) snr %u cap %#x\n", ch, freq, wl_bss.snr, wl_bss.cap);
+ 	wl_eapol_len = 0;
+ 	wl_step("connect");
++	wl_ps_on = false;
+ 	uint32_t ps[2] = { 0, 0 };                      /* vdev 0: power save off */
+ 	if (!wl_wmi_simple(WMI_STA_PS_MODE_CMDID, TAG_STA_PS_MODE, ps, 2)) {
+ 		return false;
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 42d6690..6154892 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1647,6 +1647,9 @@ sweet_gpu_quad(const struct sweet_gpu_quad *q)
+ static vm_offset_t g_fence_va;
+ static uint64_t g_fence_pa;
+ static uint32_t g_submit_seq;           /* last submitted */
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++static void gpu_pm_used(void);          /* joan_gpu_pm below */
++#endif
+ /* 0334: who submitted the last fences, for the hang report (kernel submits are not recorded) */
+ #define SUBMITTERS 64
+ static struct {
+@@ -1952,6 +1955,9 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		}
+ 		emit(pkt7(CP_SET_RENDER_MODE, 5)); emit(0); emit(0); emit(0); emit(0); emit(0);
+ 		uint32_t seq = ++g_submit_seq;
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++		gpu_pm_used();
++#endif
+ 		g_subm[seq % SUBMITTERS].seq = seq;
+ 		g_subm[seq % SUBMITTERS].pid = proc_selfpid();
+ 		proc_selfname(g_subm[seq % SUBMITTERS].name, sizeof(g_subm[0].name));
+@@ -2282,6 +2288,8 @@ taimen_gfx_measure(vm_offset_t gpu)
+ 	return a1 != a0 ? (uint32_t)((uint64_t)(c1 - c0) * 192 / (a1 - a0) / 10) : 0;
+ }
+ 
++static bool g_gfx_quick;        /* joan_gpu_pm: the RPM's MX vote stays, no 10 ms measurement, no log line */
++
+ static bool
+ taimen_gfx_set(vm_offset_t gpu, unsigned mhz)
+ {
+@@ -2313,7 +2321,7 @@ taimen_gfx_set(vm_offset_t gpu, unsigned mhz)
+ 		printf("SWEET GPU: gfx3d rcg to XO: timeout\n");
+ 		return false;
+ 	}
+-	if (row[r].mx > 128 && !sweet_rpm_rail_level(0x786d7772u, row[r].mx)) {    /* "rwmx" */
++	if (!g_gfx_quick && row[r].mx > 128 && !sweet_rpm_rail_level(0x786d7772u, row[r].mx)) {    /* "rwmx" */
+ 		return false;
+ 	}
+ 	if (row[r].mv > have) {
+@@ -2321,8 +2329,10 @@ taimen_gfx_set(vm_offset_t gpu, unsigned mhz)
+ 		bool ok = sweet_pmic_write(0x514, 0x40, (uint8_t)mv) && sweet_pmic_write(0x514, 0x41, (uint8_t)(mv >> 8));
+ 		delay(4000);
+ 		ok = ok && sweet_pmic_read(0x514, 0x40, &lo) && sweet_pmic_read(0x514, 0x41, &hi);
+-		printf("SWEET GPU: S1 %u -> %u mV: %s (reads %u)\n", have, mv, ok ? "written" : "FAILED",
+-		    (unsigned)hi << 8 | lo);
++		if (!g_gfx_quick || !ok) {
++			printf("SWEET GPU: S1 %u -> %u mV: %s (reads %u)\n", have, mv, ok ? "written" : "FAILED",
++			    (unsigned)hi << 8 | lo);
++		}
+ 		if (!ok || ((unsigned)hi << 8 | lo) != mv) {
+ 			return false;
+ 		}
+@@ -2348,6 +2358,9 @@ taimen_gfx_set(vm_offset_t gpu, unsigned mhz)
+ 	wr(cc, 0x1074, (1u << 8) | 3u);                         /* gfx3d = out_even / 2 */
+ 	wr(cc, 0x1070, 0x3);
+ 	bool upd = poll(cc, 0x1070, 1u, 0, 1);
++	if (g_gfx_quick) {
++		return upd;
++	}
+ 	uint32_t got = taimen_gfx_measure(gpu);
+ 	printf("SWEET GPU: gfx3d %u MHz (L %#x frac %#x, S1 %u mV, MX %u): pll mode %08x user %08x rcg %08x/%08x %s, measured %u MHz\n",
+ 	    mhz, row[r].l, row[r].frac, have, row[r].mx, rd(cc, 0x0), rd(cc, 0xc), rd(cc, 0x1070), rd(cc, 0x1074),
+@@ -2356,6 +2369,103 @@ taimen_gfx_set(vm_offset_t gpu, unsigned mhz)
+ }
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++/*
++ * LG V30 battery (joanbatt bit 1): 710 MHz at 1024 mV was held all day. After 4 s without a submit (1 s with the
++ * display off) the idle GPU goes to 342 MHz and S1 to that row's 775 mV; the third submit within half a second
++ * brings 710 MHz back. The clock moves only under the VM lock with the ring empty and the GPU idle, the rail goes
++ * up before the clock and down after it. MX keeps its vote (the modem and the ADSP share it).
++ */
++extern int joan_display_off;
++extern int joan_batt(int bit);
++static int g_pm_chan;
++static bool g_pm_low;
++static uint32_t g_pm_n;                 /* submits since the last look */
++static uint64_t g_pm_when;              /* the last submit */
++
++static void
++gpu_pm_used(void)                       /* VM lock held */
++{
++	g_pm_when = mach_absolute_time();
++	if (++g_pm_n == 3 && g_pm_low) {
++		thread_wakeup(&g_pm_chan);
++	}
++}
++
++static bool
++gpu_pm_idle(void)                       /* VM lock held */
++{
++	for (int i = 0; i < 300; i++) {         /* 3 ms at most */
++		if (fence_now() == g_submit_seq && gr(g_gpu, R_CP_RB_RPTR) == rb_n &&
++		    (gr(g_gpu, R_RBBM_STATUS) & ~1u) == 0) {
++			return true;
++		}
++		delay(10);
++	}
++	return false;
++}
++
++static void
++gpu_pm_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t moves = 0, fails = 0;
++	for (;;) {
++		uint64_t idle = usecs(mach_absolute_time() - g_pm_when) / 1000;
++		bool up = g_pm_low && g_pm_n >= 3, down = !g_pm_low && idle > (joan_display_off ? 1000 : 4000);
++		bool retry = false;
++		if (g_ready && (up || down)) {
++			lck_mtx_lock(&sweet_gpu_vm_lock);
++			if (g_ready && gpu_pm_idle()) {
++				g_gfx_quick = true;
++				bool ok = taimen_gfx_set(g_tgpu, up ? 710 : 342);
++				g_gfx_quick = false;
++				if (ok && down) {
++					ok = sweet_pmic_write(0x514, 0x40, 775 & 0xff) && sweet_pmic_write(0x514, 0x41, 775 >> 8);
++				}
++				if (ok) {
++					g_pm_low = down;
++				} else if (down) {
++					/* the rail or the clock did not follow: back to the state that ran all along */
++					(void)taimen_gfx_set(g_tgpu, 710);
++				}
++				if (!ok && ++fails >= 5) {
++					(void)taimen_gfx_set(g_tgpu, 710);
++					printf("JOAN BATT: GPU clock: %u failures, left at 710 MHz\n", fails);
++					g_pm_low = false;
++					lck_mtx_unlock(&sweet_gpu_vm_lock);
++					return;
++				}
++				if (++moves <= 10 || moves % 200 == 0) {
++					printf("JOAN BATT: GPU %s, %s (move %u)\n", up ? "710 MHz 1024 mV" : "342 MHz 775 mV",
++					    ok ? "ok" : "FAILED", moves);
++				}
++			} else {
++				retry = up;
++			}
++			lck_mtx_unlock(&sweet_gpu_vm_lock);
++		}
++		if (!retry) {
++			g_pm_n = 0;
++		}
++		(void)assert_wait_timeout((event_t)&g_pm_chan, THREAD_UNINT, retry ? 2 : 500, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static void
++gpu_pm_start(void)
++{
++	thread_t t;
++	if (!joan_batt(1) || g_tgpu == 0 || g_max_mhz != 710) {
++		return;
++	}
++	g_pm_when = mach_absolute_time();
++	if (kernel_thread_start(gpu_pm_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif
++
+ /* Step 2: command processor. */
+ /*
+  * 0332: taimengpuhang=S: S seconds after the service is up, hang the CP on purpose (a
+@@ -2573,6 +2683,9 @@ cp_test(vm_offset_t gpu, int level)
+ 				printf("SWEET GPU: full-screen quad %llu us at 300 MHz\n", us300);
+ 			}
+ 			hang_test_start();
++#if defined(ARM64_BOARD_CONFIG_TAIMEN)
++			gpu_pm_start();
++#endif
+ 			return;
+ 		}
+ 		if (level >= 7) {
+diff --git a/iokit/Kernel/arm/JoanAudio.cpp b/iokit/Kernel/arm/JoanAudio.cpp
+index 4485f73..2c67648 100644
+--- a/iokit/Kernel/arm/JoanAudio.cpp
++++ b/iokit/Kernel/arm/JoanAudio.cpp
+@@ -21,6 +21,8 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++extern "C" int joan_display_off;
++extern "C" int joan_batt(int bit);
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <sys/errno.h>
+@@ -2694,7 +2696,7 @@ audio_thread(void *arg, wait_result_t)
+ 		if (busy) {
+ 			IODelay(200);
+ 		} else {
+-			IOSleep(m4 && !sess_on ? 10 : 2);       /* nothing plays: fewer wakeups */
++			IOSleep(m4 && !sess_on ? (!joan_batt(16) ? 10 : joan_display_off ? 40 : 20) : 2);       /* nothing plays: fewer wakeups */
+ 		}
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f9af333..28fdd16 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -59,6 +59,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <sys/proc.h>
+ 
+ enum {
+@@ -908,6 +909,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 				joan_blit_invalidate();
+ 				joan_display_off = off;
++				thread_wakeup((event_t)&joan_display_off);      /* joan_clock.c */
+ 				IOLockWakeup(fFB->fLock, &fFB->fShownID, false);
+ 			}
+ 			IOLockUnlock(fFB->fLock);
